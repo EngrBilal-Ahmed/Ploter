@@ -362,5 +362,5 @@ def main(database_file, eligible_file, *, port=8081, show=True):
     async def page():
         await build_dashboard(database_file, eligible_file)
 
-    ui.run(page, title="PSX Circuit & Volume Watch", host="127.0.0.1", port=port,
+    ui.run(page, title="PSX Circuit & Volume Watch", host="0.0.0.0", port=port,
            reload=False, show=show)

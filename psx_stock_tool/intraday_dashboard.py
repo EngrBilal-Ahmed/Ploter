@@ -1,6 +1,7 @@
 """NiceGUI dashboard preserving the original NumPy plotter's daily-range view."""
 
 import math
+from errno import ESHUTDOWN
 
 from nicegui import run, ui
 import pandas as pd
@@ -353,9 +354,10 @@ async def build_intraday_dashboard(database_file):
         status.set_text("Enter at least one stock symbol and apply the stock list.")
 
 
+
 def main(database_file, *, port=8082, show=True):
     async def page():
         await build_intraday_dashboard(database_file)
 
-    ui.run(page, title="PSX Intraday Range Dashboard", host="127.0.0.1",
+    ui.run(page, title="PSX Intraday Range Dashboard", host="0.0.0.0",
            port=port, reload=False, show=show)

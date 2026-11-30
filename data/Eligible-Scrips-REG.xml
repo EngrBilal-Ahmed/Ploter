@@ -214,10 +214,6 @@
             <symbol_name>Aisha Steel Mills Limited</symbol_name>
         </data>
         <data>
-            <symbol_code>ASLCPS</symbol_code>
-            <symbol_name>Aisha Steel Convt (Pref) Right</symbol_name>
-        </data>
-        <data>
             <symbol_code>ASLPS</symbol_code>
             <symbol_name>Aisha Steel Convertible (Pref)</symbol_name>
         </data>
@@ -272,10 +268,6 @@
         <data>
             <symbol_code>BAPL</symbol_code>
             <symbol_name>Bawany Air Products Limited</symbol_name>
-        </data>
-        <data>
-            <symbol_code>BAPLR1</symbol_code>
-            <symbol_name>Bawany Air Products LimitedRight</symbol_name>
         </data>
         <data>
             <symbol_code>BATA</symbol_code>
@@ -1626,10 +1618,6 @@
             <symbol_name>Premier Insurance Limited</symbol_name>
         </data>
         <data>
-            <symbol_code>PINLR</symbol_code>
-            <symbol_name>Premier Insurance Limited (RIGHT)</symbol_name>
-        </data>
-        <data>
             <symbol_code>PIOC</symbol_code>
             <symbol_name>Pioneer Cement Limited</symbol_name>
         </data>
@@ -2016,10 +2004,6 @@
         <data>
             <symbol_code>STL</symbol_code>
             <symbol_name>Supernet Technologies Limited</symbol_name>
-        </data>
-        <data>
-            <symbol_code>STLR</symbol_code>
-            <symbol_name>Supernet Technologies Limited.(Right)</symbol_name>
         </data>
         <data>
             <symbol_code>STML</symbol_code>
