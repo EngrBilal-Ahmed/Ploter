@@ -3,7 +3,7 @@ import matplotlib.pyplot as plt
 import mplcursors
 import pandas as pd
 
-from .data import calculate_intraday_ranges, get_stock_data
+from .data import calculate_intraday_ranges, get_stock_data, get_stock_frames
 
 
 def maximize_figure(fig):
@@ -23,8 +23,10 @@ def maximize_figure(fig):
 
 def plot_stock(stock_name, config):
     """Fetch and plot price data plus the intraday percentage range."""
-    df = get_stock_data(stock_name, config)
+    _plot_frame(stock_name, config, get_stock_data(stock_name, config))
 
+
+def _plot_frame(stock_name, config, df):
     if df.empty:
         print(f"No valid price data was returned for {stock_name}.")
         return
@@ -113,7 +115,10 @@ def plot_stock(stock_name, config):
 
 def plot_stocks(config):
     """Create one graph for each configured stock and show all windows."""
-    for stock_name in config.stock_names:
-        plot_stock(stock_name, config)
+    frames, failures = get_stock_frames(config.stock_names, config)
+    for stock_name, frame in frames.items():
+        if stock_name in failures:
+            print(f"{stock_name}: {failures[stock_name]}; using cached data.")
+        _plot_frame(stock_name, config, frame)
 
     plt.show()

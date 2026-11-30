@@ -10,6 +10,7 @@ import pandas as pd
 from .charting import circuit_price_series
 from .data import calculate_intraday_ranges
 from .database import initialize_database
+from .providers import market_today
 from .surveillance import SignalConfig, analyze_circuits
 
 
@@ -18,12 +19,13 @@ def load_intraday_history(database_file, symbols, days, circuit_config=SignalCon
     if not isinstance(days, int) or days < 1:
         raise ValueError("History days must be a whole number of at least 1")
     frames = {}
+    today = market_today().isoformat()
     with closing(sqlite3.connect(database_file)) as connection, connection:
         initialize_database(connection)
         for symbol in symbols:
             latest = connection.execute(
                 "SELECT MAX(date) FROM stock_prices WHERE symbol = ? AND date <= ?",
-                (symbol, date.today().isoformat()),
+                (symbol, today),
             ).fetchone()[0]
             if latest is None:
                 continue

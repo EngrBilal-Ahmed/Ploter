@@ -6,7 +6,7 @@ from nicegui import run, ui
 import pandas as pd
 
 from .config import AppConfig, PRICE_GRAPH_OPTIONS
-from .data import get_stock_data, load_stock_list, save_stock_list
+from .data import get_stock_frames, load_stock_list, save_stock_list
 from .gui import DEFAULT_STOCKS, parse_stock_symbols
 from .intraday import intraday_chart_options, load_intraday_history, session_rows
 from .surveillance import SignalConfig
@@ -54,7 +54,7 @@ async def build_intraday_dashboard(database_file):
             with ui.row().classes("items-start gap-5"):
                 history_days = ui.number("History (calendar days)", value=120, min=1, step=1, format="%.0f", ).classes(
                     "w-48")
-                refresh_days = ui.number("Refresh recent days", value=5, min=0, step=1, format="%.0f", ).classes("w-48")
+                refresh_days = ui.number("Refresh recent days", value=0, min=0, step=1, format="%.0f", ).classes("w-48")
                 with ui.column().classes("gap-1"):
                     ui.label("Price chart").classes("text-sm text-slate-600")
                     price_view = ui.radio({"line": "Line", "candlestick": "Candlesticks"}, value="candlestick", ).props(
@@ -278,18 +278,14 @@ async def build_intraday_dashboard(database_file):
             return
         set_busy(True)
         errors.set_visibility(False)
-        failures = []
+        status.set_text(f"Fetching missing sessions for {len(config.stock_names)} stock(s)...")
         try:
-            for index, symbol in enumerate(config.stock_names, 1):
-                status.set_text(f"Fetching {symbol} ({index}/{len(config.stock_names)})...")
-                try:
-                    frame = await run.io_bound(
-                        get_stock_data, symbol, config, raise_on_download_error=True,
-                    )
-                    if frame.empty:
-                        failures.append(f"{symbol}: no candles in the requested period; older cache may be shown.")
-                except Exception as error:
-                    failures.append(f"{symbol}: {error}")
+            frames, errors_by_symbol = await run.io_bound(get_stock_frames, config.stock_names, config)
+            failures = [f"{symbol}: {error}" for symbol, error in errors_by_symbol.items()]
+            failures.extend(
+                f"{symbol}: no candles in the requested period; older cache may be shown."
+                for symbol, frame in frames.items() if frame.empty and symbol not in errors_by_symbol
+            )
             if failures:
                 errors.set_value("\n".join(failures))
                 errors.set_visibility(True)

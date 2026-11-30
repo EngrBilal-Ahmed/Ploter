@@ -74,7 +74,7 @@ def build_page() -> None:
             ui.label("Graph settings").classes("text-lg font-semibold mb-3")
             with ui.row().classes("w-full items-start gap-5"):
                 history_days = ui.number("History (days)", value=120, min=1, step=1, format="%.0f").classes("w-40")
-                refresh_days = ui.number("Refresh recent days", value=5, min=0, step=1, format="%.0f").classes("w-48")
+                refresh_days = ui.number("Refresh recent days", value=0, min=0, step=1, format="%.0f").classes("w-48")
                 with ui.column().classes("gap-1"):
                     ui.label("Price lines").classes("text-sm text-slate-600")
                     with ui.row().classes("gap-2"):

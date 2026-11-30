@@ -10,10 +10,11 @@ from unittest.mock import patch
 import pandas as pd
 
 from psx_stock_tool.dashboard import chart_options
-from psx_stock_tool.dashboard_sync import plan_fetch_start, sync_eligible_prices
+from psx_stock_tool.dashboard_sync import sync_eligible_prices
 from psx_stock_tool.database import initialize_database
 from psx_stock_tool.eligibility import load_eligible_stocks
 from psx_stock_tool.ingestion import cache_api_prices
+from psx_stock_tool.providers import PriceRouter
 from psx_stock_tool.surveillance import (
     SignalConfig, analyze_prices, load_dashboard_overview, load_symbol_analysis,
 )
@@ -102,6 +103,12 @@ class EligibleDashboardTests(unittest.TestCase):
         self.directory = TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.database = str(Path(self.directory.name) / "cache.db")
+        router = patch("psx_stock_tool.price_sync.PRICE_ROUTER", PriceRouter(hosts=()))
+        router.start()
+        self.addCleanup(router.stop)
+        holidays = patch("psx_stock_tool.price_sync.MARKET_CALENDAR.holidays", return_value=frozenset())
+        holidays.start()
+        self.addCleanup(holidays.stop)
         self.eligible = Path(self.directory.name) / "eligible.xml"
         self.eligible.write_text(
             "<eligible_data><data>"
@@ -136,35 +143,23 @@ class EligibleDashboardTests(unittest.TestCase):
 
     def test_bad_eligibility_never_falls_back_to_all_stocks(self):
         self.eligible.write_text("<eligible_data/>", encoding="utf-8")
-        with patch("psx_stock_tool.dashboard_sync.psxdata.stocks") as fetch:
+        with patch("psx_stock_tool.providers.psxdata.stocks") as fetch:
             with self.assertRaises(ValueError):
                 sync_eligible_prices(self.database, self.eligible)
             fetch.assert_not_called()
 
-    def test_gap_plan_refresh_and_checked_empty_ranges(self):
-        sessions = [date(2025, 1, day) for day in (1, 2, 3, 6)]
-        stored = [sessions[0], sessions[2]]
-        first = plan_fetch_start(stored, sessions, [], sessions[0], sessions[-1], 0)
-        self.assertEqual(first, sessions[1])
-        self.assertIsNone(plan_fetch_start(
-            stored, sessions, [(sessions[0], sessions[-1])], sessions[0], sessions[-1], 0
-        ))
-        self.assertEqual(plan_fetch_start(
-            stored, sessions, [(sessions[0], sessions[-1])], sessions[0], sessions[-1], 2
-        ), date(2025, 1, 5))
-
     def test_only_eligible_are_fetched_and_empty_results_are_remembered(self):
         frame = prices(4)
-        with patch("psx_stock_tool.dashboard_sync.psxdata.stocks",
+        with patch("psx_stock_tool.providers.psxdata.stocks",
                    side_effect=[frame, pd.DataFrame()]) as fetch:
             result = sync_eligible_prices(
-                self.database, self.eligible, history_start=date(2025, 1, 1), end_date=date(2025, 1, 6)
+                self.database, self.eligible, history_start=date(2025, 1, 1), end_date=date(2025, 1, 6), workers=1
             )
         self.assertFalse(result.failures)
         self.assertEqual(result.requested, 2)
         self.assertEqual([call.args[0] for call in fetch.call_args_list], ["ABC", "DEF"])
         self.assertEqual(fetch.call_args_list[0].kwargs["start"], date(2025, 1, 6))
-        with patch("psx_stock_tool.dashboard_sync.psxdata.stocks") as fetch:
+        with patch("psx_stock_tool.providers.psxdata.stocks") as fetch:
             result = sync_eligible_prices(
                 self.database, self.eligible, history_start=date(2025, 1, 1), end_date=date(2025, 1, 6)
             )
@@ -172,21 +167,20 @@ class EligibleDashboardTests(unittest.TestCase):
         self.assertEqual(result.unchanged, 2)
 
     def test_failed_symbols_are_reported_and_not_marked_checked(self):
-        with patch("psx_stock_tool.dashboard_sync.psxdata.stocks",
+        with patch("psx_stock_tool.providers.psxdata.stocks",
                    side_effect=[RuntimeError("offline"), pd.DataFrame()]):
-            with self.assertLogs("psx_stock_tool.dashboard_sync", level="ERROR"):
-                result = sync_eligible_prices(
-                    self.database, self.eligible, history_start=date(2025, 1, 1), end_date=date(2025, 1, 6)
-                )
-        self.assertEqual(result.failures, {"ABC": "offline"})
-        self.assertEqual(self.query("SELECT DISTINCT symbol FROM dashboard_sync_ranges"), [("DEF",)])
+            result = sync_eligible_prices(
+                self.database, self.eligible, history_start=date(2025, 1, 1), end_date=date(2025, 1, 6), workers=1
+            )
+        self.assertEqual(result.failures, {"ABC": "psxdata: offline"})
+        self.assertEqual(self.query("SELECT DISTINCT symbol FROM price_sync_checks"), [("DEF",)])
 
     def test_internal_gap_is_found_from_another_eligible_market_history(self):
         with closing(sqlite3.connect(self.database)) as connection, connection:
             cache_api_prices(
                 connection, prices(3), "DEF", date(2025, 1, 1), date(2025, 1, 3)
             )
-        with patch("psx_stock_tool.dashboard_sync.psxdata.stocks",
+        with patch("psx_stock_tool.providers.psxdata.stocks",
                    return_value=pd.DataFrame()) as fetch:
             sync_eligible_prices(
                 self.database, self.eligible, history_start=date(2025, 1, 1), end_date=date(2025, 1, 3)
@@ -197,14 +191,14 @@ class EligibleDashboardTests(unittest.TestCase):
 
     def test_refresh_forces_previously_checked_recent_days(self):
         for _ in range(2):
-            with patch("psx_stock_tool.dashboard_sync.psxdata.stocks",
+            with patch("psx_stock_tool.providers.psxdata.stocks",
                        return_value=pd.DataFrame()) as fetch:
                 sync_eligible_prices(
                     self.database, self.eligible, history_start=date(2025, 1, 1),
                     end_date=date(2025, 1, 6), refresh_days=2,
                 )
                 self.assertEqual(fetch.call_count, 2)
-                self.assertTrue(all(call.kwargs["start"] <= date(2025, 1, 5)
+                self.assertTrue(all(call.kwargs["start"] <= date(2025, 1, 6)
                                     for call in fetch.call_args_list))
 
 

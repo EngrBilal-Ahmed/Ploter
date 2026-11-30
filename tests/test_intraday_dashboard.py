@@ -17,6 +17,7 @@ from psx_stock_tool.data import (
 )
 from psx_stock_tool.database import initialize_database
 from psx_stock_tool.ingestion import cache_api_prices
+from psx_stock_tool.providers import PriceRouter
 from psx_stock_tool.intraday import (
     intraday_chart_options, load_intraday_history, session_rows,
 )
@@ -57,7 +58,7 @@ class IntradayDataTests(unittest.TestCase):
         self.assertTrue(pd.isna(calculate_intraday_ranges(frame).iloc[0]["intraday_range_percent"]))
 
     def test_cache_window_ends_at_last_stored_date_and_never_fetches(self):
-        with patch("psx_stock_tool.data.psxdata.stocks") as fetch:
+        with patch("psx_stock_tool.providers.psxdata.stocks") as fetch:
             frames = load_intraday_history(self.database, ["ABC", "MISSING"], 4)
             fetch.assert_not_called()
         self.assertEqual(list(frames), ["ABC"])
@@ -172,13 +173,18 @@ class IntradayDataTests(unittest.TestCase):
         self.assertEqual(supplied.iloc[0]["upper_limit"], 110)
 
     def test_strict_fetch_raises_and_default_keeps_legacy_cache_fallback(self):
-        today = date.today()
+        today = date(2025, 1, 10)
         with closing(sqlite3.connect(self.database)) as connection, connection:
             current = prices().iloc[:1].copy()
             current["date"] = pd.to_datetime([today])
             cache_api_prices(connection, current, "ABC", today, today)
-        config = AppConfig(database_file=self.database, total_days=1)
-        with patch("psx_stock_tool.data.psxdata.stocks", side_effect=RuntimeError("offline")):
+        config = AppConfig(database_file=self.database, total_days=1, refresh_days=1)
+        with (
+            patch("psx_stock_tool.data.market_today", return_value=today),
+            patch("psx_stock_tool.price_sync.MARKET_CALENDAR.holidays", return_value=frozenset()),
+            patch("psx_stock_tool.price_sync.PRICE_ROUTER", PriceRouter(hosts=())),
+            patch("psx_stock_tool.providers.psxdata.stocks", side_effect=RuntimeError("offline")),
+        ):
             with self.assertRaisesRegex(RuntimeError, "offline"):
                 get_stock_data("ABC", config, raise_on_download_error=True)
             self.assertFalse(get_stock_data("ABC", config).empty)
@@ -265,7 +271,7 @@ class IntradayInteractionTests(unittest.IsolatedAsyncioTestCase):
 
             async with user_simulation() as user:
                 ui.page("/")(page)
-                with patch("psx_stock_tool.data.psxdata.stocks") as fetch:
+                with patch("psx_stock_tool.providers.psxdata.stocks") as fetch:
                     await user.open("/")
                     await user.should_see("Loaded cached history for 2 stock(s).", retries=100)
                     fetch.assert_not_called()
@@ -351,7 +357,7 @@ class IntradayInteractionTests(unittest.IsolatedAsyncioTestCase):
                 user.find("Circuit (%)").clear().type("20")
                 user.find("Minimum move (Rs)").clear().type("2")
                 user.find("History (calendar days)").clear().type("1")
-                with patch("psx_stock_tool.data.psxdata.stocks") as fetch:
+                with patch("psx_stock_tool.providers.psxdata.stocks") as fetch:
                     user.find("Apply circuit settings").click()
                     await user.should_see("ABC | 2025-01-06 to 2025-01-06", retries=100)
                     fetch.assert_not_called()
@@ -393,14 +399,13 @@ class IntradayInteractionTests(unittest.IsolatedAsyncioTestCase):
                 await user.should_see("Loaded cached history for 1 stock(s).", retries=100)
                 user.find("Refresh recent days").clear().type("7")
                 with patch(
-                    "psx_stock_tool.intraday_dashboard.get_stock_data",
-                    side_effect=[RuntimeError("offline"), pd.DataFrame()],
+                    "psx_stock_tool.intraday_dashboard.get_stock_frames",
+                    return_value=({"ABC": pd.DataFrame(), "DEF": pd.DataFrame()}, {"ABC": "offline"}),
                 ) as fetch:
                     user.find("Fetch / update selected").click()
                     await user.should_see("Fetch finished with 2 error(s) / empty result(s).", retries=100)
-                self.assertEqual([call.args[0] for call in fetch.call_args_list], ["ABC", "DEF"])
+                self.assertEqual(fetch.call_args.args[0], ["ABC", "DEF"])
                 self.assertEqual(fetch.call_args.args[1].refresh_days, 7)
-                self.assertTrue(fetch.call_args.kwargs["raise_on_download_error"])
                 error_box = next(
                     element for element in user.find(ui.textarea).elements
                     if element.props["label"] == "Fetch errors / empty responses"
@@ -412,16 +417,21 @@ class IntradayInteractionTests(unittest.IsolatedAsyncioTestCase):
                 chart = next(iter(user.find(ui.echart).elements))
                 self.assertEqual(len(chart.options["xAxis"][0]["data"]), 3)
                 current = prices().tail(1).copy()
-                current["date"] = pd.to_datetime([date.today()])
-                with patch("psx_stock_tool.data.psxdata.stocks", return_value=current) as provider:
+                today = date(2025, 1, 10)
+                current["date"] = pd.to_datetime([today])
+                with (
+                    patch("psx_stock_tool.data.market_today", return_value=today),
+                    patch("psx_stock_tool.price_sync.PRICE_ROUTER", PriceRouter(hosts=())),
+                    patch("psx_stock_tool.providers.psxdata.stocks", return_value=current) as provider,
+                ):
                     user.find("Fetch / update selected").click()
                     await user.should_see(
                         "Fetch finished. Loaded cached history for 2 stock(s).", retries=100,
                     )
-                self.assertEqual(provider.call_count, 2)
+                self.assertEqual({call.args[0] for call in provider.call_args_list}, {"ABC", "DEF"})
                 self.assertFalse(error_box.visible)
                 self.assertEqual(
-                    chart.options["xAxis"][0]["data"], [date.today().isoformat()],
+                    chart.options["xAxis"][0]["data"][-1], today.isoformat(),
                 )
 
 

@@ -59,9 +59,9 @@ plot_stocks(config)
 
 ## Historical CSV import
 
-The CSV importer and API sync use the same SQLite `stock_prices` table as the
-plotter; the GUI, chart controls, and cached-data fallback are unchanged. Use
-Python 3.10+ with SQLite 3.33+ and the existing dependencies in `requirements.txt`.
+The CSV importer, API sync, and plotter share the SQLite `stock_prices` table,
+organized by `(symbol, date)` for ordered range reads. Use Python 3.10+ with
+SQLite 3.35+ and the dependencies in `requirements.txt`.
 Run these commands from the project folder so they use the GUI's `stock_data.db`.
 
 ```powershell
@@ -99,22 +99,7 @@ Override the cache or chunk size if necessary:
 python scripts\import_historical_csv.py --file data\psx_2017_2025.csv --database stock_data.db --chunksize 50000
 ```
 
-### Safe automatic migration
-
-The first import, sync, or GUI database access upgrades the original cache
-transactionally. Existing OHLCV rows, saved stock lists, and `fetched_at` values
-are preserved. The table gains an integer primary-key `id`, `ldcp`, `change`,
-`change_pct`, `source`, `updated_at`, BIGINT volume affinity, and a unique index on
-`(symbol, date)`. Existing downloaded rows are marked `psxdata_api`; their derived
-values are backfilled where a previous trading close exists. CSV rows are marked
-`csv_historical`. No separate `daily_prices` table is needed.
-
-Close the app and copy `stock_data.db` before the first migration if you want an
-external backup. Migration failures roll back; unrecognized legacy columns are
-not silently discarded. Re-running imports updates matching rows without
-changing their IDs or creating duplicates.
-
-## Ongoing psxdata synchronization
+## Ongoing price synchronization
 
 ```powershell
 python src\sync_psxdata.py
@@ -122,13 +107,23 @@ python src\sync_psxdata.py --symbols AABS GLAXO SYS
 python src\sync_psxdata.py --symbols SYS --start 2017-01-01 --end 2025-12-31 --database stock_data.db
 ```
 
-By default, sync visits every symbol already in the database, from its latest
-cached date through today (inclusive). Re-fetching the latest candle captures
-corrections or a previously incomplete session; the provider cache is bypassed.
-For explicitly supplied symbols without history, `--start` sets the initial date;
-without it, `psxdata` requests its earliest available history. `--start` does not
-backfill earlier than an existing symbol's latest date; use CSV imports for
-historical backfills. An empty cache requires `--symbols` or an initial CSV import.
+By default, sync checks all cached symbols from their first stored date onward,
+filling missing trading sessions without re-fetching cached candles. It skips
+weekends and dates on the [published PSX holiday calendar](https://www.psx.com.pk/psx/exchange/general/calendar-holidays).
+Today's session is eligible only after 17:00 Pakistan time and once PSX Lens
+reports it as published. Before then, older gaps can still be filled.
+`--start` sets a different lower bound, including for historical backfills. New
+symbols default to January 2017. Use `--refresh-days` to recheck cached sessions
+within that many recent calendar days; the same publication rules apply. An empty cache requires
+`--symbols` or an initial CSV import.
+
+Sync uses up to six parallel downloads (`--workers` overrides this) and writes
+to SQLite on one thread. It batches stocks with the same missing date window
+into [PSX Lens](https://api.psxlens.com/docs) requests (up to 25 symbols, no API
+key). For dates PSX Lens doesn't return, sync uses the faster available Yahoo
+Finance chart endpoint, then falls back to `psxdata`. Yahoo endpoints share a
+data feed, and the `psxdata` upstream may return its full history even for a
+short request.
 
 API `ldcp` uses the immediately preceding trading row's close, not the preceding
 calendar day. `change` and `change_pct` are computed automatically after merging
@@ -138,10 +133,9 @@ Backfills/corrections also repair subsequent API-derived values, without
 overriding CSV-supplied changes. API candles without volume retain `NULL` volume,
 preserving the plotter's existing OHLC behavior.
 
-Each symbol commits atomically. A provider/database failure stops sync, is
-reported with a nonzero CLI exit status, and leaves previously committed symbols
-intact. Empty responses (for example, holidays) are valid and retain existing
-history. The GUI's original download-failure fallback to cached prices remains.
+Each range commits atomically. Successful downloads are kept even when other
+ranges fail; the CLI then exits with a nonzero status. Empty responses do not
+create fake prices. The GUI still shows cached prices if downloads fail.
 
 There is no pump-and-dump detector in this workspace. A future detector can call
 the service before querying `stock_prices`; synchronization errors propagate so
@@ -181,15 +175,13 @@ behavior. An unreadable/empty eligibility file reports an error, never an
 all-symbol fallback.
 
 The dashboard initially reads SQLite only. **Fetch all missing dates** uses each
-eligible symbol's stored dates, observed eligible-market sessions, and successful
-previous checks to find the earliest unchecked hole through today. A request may
-overlap existing dates to repair an interior gap in one request per symbol.
-Future weekday candidates are estimates, not an official exchange calendar;
-empty responses do not create fake prices. Pre-listing/suspended/holiday ranges
-successfully checked are recorded in `dashboard_sync_ranges` to avoid endless
-retries. Failed or malformed requests remain retryable and errors are displayed;
-successful symbols commit independently. Only one dashboard sync runs at a time
-within a process.
+eligible symbol's stored dates, observed market sessions, and recent successful
+checks to find gaps. It groups adjacent missing sessions, skipping cached
+sessions unless a refresh is requested. Historical dates not covered by the
+published PSX calendar still rely on observed sessions and weekday estimates.
+Older sessions checked successfully but not returned are retried after seven
+days. Failed requests remain retryable and errors are displayed. Only one
+watchlist dashboard sync runs at a time within a process.
 
 Set **Earliest history date** (default 2017-01-01) to limit backfills. **Refresh past
 X calendar days** forces recent ranges to be requested again, even if previously

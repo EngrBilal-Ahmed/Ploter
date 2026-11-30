@@ -1,12 +1,12 @@
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import timedelta
 import sqlite3
 
 import pandas as pd
-import psxdata
 
 from .database import initialize_database
-from .ingestion import cache_api_prices
+from .price_sync import fetch_price_ranges, plan_price_fetches
+from .providers import market_today
 
 
 def load_stock_list(database_file):
@@ -69,69 +69,43 @@ def calculate_intraday_ranges(frame):
     return frame
 
 
-def download_and_cache(
-    connection, stock_name, start_date, end_date, *, raise_on_download_error=False
-):
-    """Download a period and replace cached records for the same stock and date."""
-    if start_date > end_date:
-        return
+def get_stock_frames(stock_names, config):
+    """Fetch selected stocks together, returning their sorted frames and download errors."""
+    symbols = list(dict.fromkeys(symbol.strip().upper() for symbol in stock_names))
+    if "" in symbols or config.total_days < 0:
+        raise ValueError("Stock symbols must not be blank and history days must not be negative.")
+    end_date = market_today()
+    start_date = end_date - timedelta(days=config.total_days)
 
-    try:
-        downloaded = psxdata.stocks(stock_name, start=start_date, end=end_date)
-    except Exception as error:
-        if raise_on_download_error:
-            raise
-        print(f"{stock_name}: download failed ({error}); using cached data.")
-        return
-
-    summary = cache_api_prices(connection, downloaded, stock_name, start_date, end_date)
-    if summary.skipped:
-        print(f"{stock_name}: skipped {summary.skipped} invalid or duplicate price row(s).")
-    connection.commit()
+    with closing(sqlite3.connect(config.database_file, timeout=30)) as connection:
+        initialize_database(connection)
+        plans = plan_price_fetches(connection, dict.fromkeys(symbols, start_date), end_date, config.refresh_days)
+        failures = {}
+        for plan, _, error in fetch_price_ranges(connection, plans):
+            if error is not None:
+                failures.setdefault(plan.symbol, []).append(str(error))
+        frames = {
+            symbol: pd.read_sql_query(
+                """
+                SELECT date, open, high, low, close, volume
+                FROM stock_prices WHERE symbol = ? AND date BETWEEN ? AND ? ORDER BY date
+                """,
+                connection,
+                params=(symbol, start_date.isoformat(), end_date.isoformat()),
+                parse_dates=["date"],
+            )
+            for symbol in symbols
+        }
+    return frames, {symbol: "; ".join(dict.fromkeys(errors)) for symbol, errors in failures.items()}
 
 
 def get_stock_data(stock_name, config, *, raise_on_download_error=False):
-    """Read cached data and download only missing history plus recent values."""
+    """Read cached data and fill unchecked gaps or explicitly refreshed sessions."""
     stock_name = stock_name.strip().upper()
-    end_date = date.today()
-    start_date = end_date - timedelta(days=config.total_days)
-
-    with closing(sqlite3.connect(config.database_file)) as connection, connection:
-        initialize_database(connection)
-        first_cached = connection.execute(
-            "SELECT MIN(date) FROM stock_prices WHERE symbol = ?", (stock_name,)
-        ).fetchone()[0]
-
-        if first_cached is None:
-            download_and_cache(
-                connection, stock_name, start_date, end_date,
-                raise_on_download_error=raise_on_download_error,
-            )
-        else:
-            first_cached_date = date.fromisoformat(first_cached)
-            if start_date < first_cached_date:
-                download_and_cache(
-                    connection,
-                    stock_name,
-                    start_date,
-                    first_cached_date - timedelta(days=1),
-                    raise_on_download_error=raise_on_download_error,
-                )
-
-            refresh_start = max(start_date, end_date - timedelta(days=config.refresh_days))
-            download_and_cache(
-                connection, stock_name, refresh_start, end_date,
-                raise_on_download_error=raise_on_download_error,
-            )
-
-        return pd.read_sql_query(
-            """
-            SELECT date, open, high, low, close, volume
-            FROM stock_prices
-            WHERE symbol = ? AND date BETWEEN ? AND ?
-            ORDER BY date
-            """,
-            connection,
-            params=(stock_name, start_date.isoformat(), end_date.isoformat()),
-            parse_dates=["date"],
-        )
+    frames, failures = get_stock_frames([stock_name], config)
+    if stock_name in failures:
+        details = f"{stock_name}: {failures[stock_name]}"
+        if raise_on_download_error:
+            raise RuntimeError(details)
+        print(f"{details}; using cached data.")
+    return frames[stock_name]

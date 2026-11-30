@@ -13,7 +13,7 @@ import pandas as pd
 
 from psx_stock_tool.config import AppConfig
 from psx_stock_tool.data import get_stock_data, load_stock_list, save_stock_list
-from psx_stock_tool.database import initialize_database
+from psx_stock_tool.database import initialize_database, is_clustered, migrate_price_table
 from psx_stock_tool.ingestion import (
     CSV_COLUMNS,
     IngestionSummary,
@@ -21,6 +21,8 @@ from psx_stock_tool.ingestion import (
     import_historical_csv,
     normalize_price_data,
 )
+from psx_stock_tool.providers import PriceRouter
+from scripts.migrate_price_cache import migrate
 from src.sync_psxdata import sync_psxdata
 
 
@@ -54,6 +56,36 @@ def candles(*rows):
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_backup_first_migration_preserves_current_rows_and_other_tables(self):
+        with TemporaryDirectory() as work:
+            path = Path(work) / "prices.db"
+            backup = Path(work) / "backup.db"
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute(LEGACY_SCHEMA)
+                for column, kind in (
+                    ("id", "INTEGER"), ("ldcp", "REAL"), ("change", "REAL"),
+                    ("change_pct", "REAL"), ("source", "TEXT"), ("updated_at", "TEXT"),
+                ):
+                    connection.execute(f"ALTER TABLE stock_prices ADD COLUMN {column} {kind}")
+                connection.execute(
+                    "INSERT INTO stock_prices VALUES "
+                    "('ABC', '2025-01-03', 10, 11, 9, 10, 555, 'fetched', 41, 5, 6, 7, 'csv_historical', 'updated')"
+                )
+                connection.execute("CREATE TABLE notes (content TEXT)")
+                connection.execute("INSERT INTO notes VALUES ('keep me')")
+                connection.execute("CREATE VIEW last_prices AS SELECT id, close FROM stock_prices")
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "Legacy price cache"):
+                    initialize_database(connection)
+            self.assertEqual(migrate(path, backup), 1)
+            self.assertIsNone(migrate(path, backup))
+            query = "SELECT id, ldcp, change, change_pct, source, fetched_at, updated_at FROM stock_prices"
+            with closing(sqlite3.connect(path)) as migrated, closing(sqlite3.connect(backup)) as original:
+                self.assertEqual(migrated.execute(query).fetchall(), original.execute(query).fetchall())
+                self.assertTrue(is_clustered(migrated))
+                self.assertFalse(is_clustered(original))
+                self.assertEqual(migrated.execute("SELECT * FROM notes").fetchall(), [("keep me",)])
+                self.assertEqual(migrated.execute("SELECT * FROM last_prices").fetchall(), [(41, 10)])
+
     def test_legacy_migration_preserves_prices_settings_and_timestamps(self):
         with closing(sqlite3.connect(":memory:")) as connection, connection:
             connection.execute(LEGACY_SCHEMA)
@@ -68,7 +100,7 @@ class DatabaseTests(unittest.TestCase):
                 "CREATE TABLE app_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL)"
             )
             connection.execute("INSERT INTO app_settings VALUES ('stock_list', 'ABC\\nSYS')")
-            initialize_database(connection)
+            migrate_price_table(connection)
             first = connection.execute(
                 "SELECT symbol, date, open, high, low, close, volume, fetched_at "
                 "FROM stock_prices ORDER BY date LIMIT 1"
@@ -89,6 +121,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(dict(
                 (row[1], row[2]) for row in connection.execute("PRAGMA table_info(stock_prices)")
             )["volume"], "BIGINT")
+            self.assertTrue(is_clustered(connection))
             before = connection.execute("SELECT * FROM stock_prices ORDER BY id").fetchall()
             initialize_database(connection)
             self.assertEqual(
@@ -97,31 +130,33 @@ class DatabaseTests(unittest.TestCase):
             with self.assertRaises(sqlite3.IntegrityError):
                 connection.execute(
                     "INSERT INTO stock_prices "
-                    "(symbol, date, source, updated_at, fetched_at) VALUES "
-                    "('ABC', '2025-01-02', 'csv_historical', 'now', 'now')"
+                    "(id, symbol, date, source, updated_at, fetched_at) VALUES "
+                    "(3, 'ABC', '2025-01-02', 'csv_historical', 'now', 'now')"
                 )
 
     def test_failed_migration_rolls_back_ddl_and_rows(self):
-        with closing(sqlite3.connect(":memory:")) as connection, connection:
-            connection.execute(LEGACY_SCHEMA.replace(",\n        PRIMARY KEY (symbol, date)", ""))
+        with TemporaryDirectory() as work:
+            path = Path(work) / "prices.db"
+            backup = Path(work) / "backup.db"
             row = ("ABC", "2025-01-02", 10, 11, 9, 10, 100, "original-time")
-            connection.executemany("INSERT INTO stock_prices VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [row, row])
+            with closing(sqlite3.connect(path)) as connection, connection:
+                connection.execute(LEGACY_SCHEMA.replace(",\n        PRIMARY KEY (symbol, date)", ""))
+                connection.executemany("INSERT INTO stock_prices VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [row, row])
             with self.assertRaises(sqlite3.IntegrityError):
-                initialize_database(connection)
-            self.assertEqual(connection.execute("SELECT * FROM stock_prices").fetchall(), [row, row])
-            self.assertNotIn(
-                "id", [row[1] for row in connection.execute("PRAGMA table_info(stock_prices)")]
-            )
-            self.assertIsNone(connection.execute(
-                "SELECT name FROM sqlite_master WHERE name = 'stock_prices_migrating'"
-            ).fetchone())
+                migrate(path, backup)
+            for file in (path, backup):
+                with closing(sqlite3.connect(file)) as connection:
+                    self.assertEqual(connection.execute("SELECT * FROM stock_prices").fetchall(), [row, row])
+                    self.assertIsNone(connection.execute(
+                        "SELECT name FROM sqlite_master WHERE name = 'stock_prices_migrating'"
+                    ).fetchone())
 
     def test_unknown_legacy_columns_are_not_discarded(self):
         with closing(sqlite3.connect(":memory:")) as connection, connection:
             connection.execute(LEGACY_SCHEMA)
             connection.execute("ALTER TABLE stock_prices ADD COLUMN custom_note TEXT")
             with self.assertRaisesRegex(sqlite3.DatabaseError, "Unrecognized"):
-                initialize_database(connection)
+                migrate_price_table(connection)
             self.assertIn(
                 "custom_note", [row[1] for row in connection.execute("PRAGMA table_info(stock_prices)")]
             )
@@ -203,6 +238,12 @@ class PipelineTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.database = str(Path(self.directory.name) / "prices.db")
         self.csv_file = Path(self.directory.name) / "history.csv"
+        router = patch("psx_stock_tool.price_sync.PRICE_ROUTER", PriceRouter(hosts=()))
+        router.start()
+        self.addCleanup(router.stop)
+        holidays = patch("psx_stock_tool.price_sync.MARKET_CALENDAR.holidays", return_value=frozenset())
+        holidays.start()
+        self.addCleanup(holidays.stop)
 
     def write_csv(self, rows, columns=CSV_COLUMNS):
         with self.csv_file.open("w", newline="", encoding="utf-8") as output:
@@ -280,7 +321,7 @@ class PipelineTests(unittest.TestCase):
                         import_historical_csv(self.csv_file, self.database, chunksize=size)
                     self.assertEqual(self.query("SELECT * FROM stock_prices"), original)
 
-    def test_sync_starts_at_each_latest_date_and_uses_previous_trading_close(self):
+    def test_sync_fetches_only_gaps_and_uses_previous_trading_close(self):
         self.write_csv([
             historical_row(day="2025-01-02", close="10"),
             historical_row(day="2025-01-03", close="11"),
@@ -293,11 +334,11 @@ class PipelineTests(unittest.TestCase):
                 return candles(("2025-01-06", 12), ("2025-01-03", 11), ("2025-01-07", 13))
             return candles(("2025-01-02", 12), ("2025-01-06", 15))
 
-        with patch("src.sync_psxdata.psxdata.stocks", side_effect=provider) as fetch:
-            summary = sync_psxdata(self.database, end_date=date(2025, 1, 7))
-        self.assertEqual(summary, IngestionSummary(total_rows=5, inserted=3, updated=2))
-        self.assertEqual(fetch.call_args_list[0].kwargs["start"], date(2025, 1, 3))
-        self.assertEqual(fetch.call_args_list[1].kwargs["start"], date(2025, 1, 2))
+        with patch("psx_stock_tool.providers.psxdata.stocks", side_effect=provider) as fetch:
+            summary = sync_psxdata(self.database, end_date=date(2025, 1, 7), workers=1)
+        self.assertEqual(summary, IngestionSummary(total_rows=3, inserted=3))
+        self.assertEqual(fetch.call_args_list[0].kwargs["start"], date(2025, 1, 6))
+        self.assertEqual(fetch.call_args_list[1].kwargs["start"], date(2025, 1, 3))
         self.assertFalse(fetch.call_args_list[0].kwargs["cache"])
         self.assertEqual(self.query(
             "SELECT ldcp, change, change_pct, source FROM stock_prices "
@@ -308,23 +349,28 @@ class PipelineTests(unittest.TestCase):
         ), [(12, 1)])
 
     def test_sync_uses_today_as_default_and_is_repeatable(self):
-        self.write_csv([historical_row(day=date.today().isoformat())])
+        today = date(2025, 1, 3)
+        self.write_csv([historical_row(day=today.isoformat())])
         import_historical_csv(self.csv_file, self.database)
-        with patch("src.sync_psxdata.psxdata.stocks", return_value=candles((date.today(), 12))) as fetch:
-            for _ in range(2):
-                result = sync_psxdata(self.database)
-                self.assertEqual(result, IngestionSummary(total_rows=1, updated=1))
-            self.assertEqual(fetch.call_args.kwargs["end"], date.today())
+        with (
+            patch("src.sync_psxdata.market_today", return_value=today),
+            patch("psx_stock_tool.providers.psxdata.stocks", return_value=candles((today, 12))) as fetch,
+        ):
+            self.assertEqual(sync_psxdata(self.database), IngestionSummary())
+            fetch.assert_not_called()
+            result = sync_psxdata(self.database, refresh_days=1)
+            self.assertEqual(result, IngestionSummary(total_rows=1, updated=1))
+            self.assertEqual(fetch.call_args.kwargs["end"], today)
         self.assertEqual(self.query("SELECT COUNT(*) FROM stock_prices"), [(1,)])
 
     def test_new_symbol_empty_history_and_optional_start(self):
-        with patch("src.sync_psxdata.psxdata.stocks", return_value=candles(("2025-01-03", 10))) as fetch:
+        with patch("psx_stock_tool.providers.psxdata.stocks", return_value=candles(("2025-01-03", 10))) as fetch:
             result = sync_psxdata(self.database, [" abc ", "ABC"], end_date=date(2025, 1, 3))
             self.assertEqual(fetch.call_count, 1)
-            self.assertIsNone(fetch.call_args.kwargs["start"])
+            self.assertEqual(fetch.call_args.kwargs["start"], date(2017, 1, 2))
         self.assertEqual(result.inserted, 1)
         self.assertEqual(self.query("SELECT ldcp, change, change_pct FROM stock_prices"), [(None, None, None)])
-        with patch("src.sync_psxdata.psxdata.stocks", return_value=pd.DataFrame()) as fetch:
+        with patch("psx_stock_tool.providers.psxdata.stocks", return_value=pd.DataFrame()) as fetch:
             result = sync_psxdata(
                 self.database, ["XYZ"], start_date=date(2025, 1, 1), end_date=date(2025, 1, 3)
             )
@@ -343,7 +389,7 @@ class PipelineTests(unittest.TestCase):
         self.write_csv([historical_row()])
         import_historical_csv(self.csv_file, self.database)
         original = self.query("SELECT * FROM stock_prices")
-        with patch("src.sync_psxdata.psxdata.stocks", side_effect=RuntimeError("provider unavailable")):
+        with patch("psx_stock_tool.providers.psxdata.stocks", side_effect=RuntimeError("provider unavailable")):
             with self.assertRaisesRegex(RuntimeError, "provider unavailable"):
                 sync_psxdata(self.database, end_date=date(2025, 1, 3))
         self.assertEqual(self.query("SELECT * FROM stock_prices"), original)
@@ -384,14 +430,17 @@ class PipelineTests(unittest.TestCase):
         ), [(0, 10, None)])
 
     def test_existing_plotter_reads_history_and_refreshes_same_schema(self):
-        today = date.today()
+        today = date(2025, 1, 3)
         self.write_csv([
             historical_row(day=(today - timedelta(days=2)).isoformat(), close="10"),
             historical_row(day=(today - timedelta(days=1)).isoformat(), close="11"),
         ])
         import_historical_csv(self.csv_file, self.database)
         config = AppConfig(database_file=self.database, total_days=2, refresh_days=1)
-        with patch("psx_stock_tool.data.psxdata.stocks", return_value=candles((today, 12))) as fetch:
+        with (
+            patch("psx_stock_tool.data.market_today", return_value=today),
+            patch("psx_stock_tool.providers.psxdata.stocks", return_value=candles((today, 12))) as fetch,
+        ):
             frame = get_stock_data(" abc ", config)
         self.assertEqual(fetch.call_count, 1)
         self.assertEqual(list(frame.columns), ["date", "open", "high", "low", "close", "volume"])
@@ -404,11 +453,14 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(load_stock_list(self.database), "ABC\nSYS")
 
     def test_plotter_keeps_cached_fallback_on_network_failure(self):
-        today = date.today().isoformat()
-        self.write_csv([historical_row(day=today)])
+        today = date(2025, 1, 3)
+        self.write_csv([historical_row(day=today.isoformat())])
         import_historical_csv(self.csv_file, self.database)
-        with patch("psx_stock_tool.data.psxdata.stocks", side_effect=RuntimeError("offline")):
-            frame = get_stock_data("ABC", AppConfig(database_file=self.database, total_days=1))
+        with (
+            patch("psx_stock_tool.data.market_today", return_value=today),
+            patch("psx_stock_tool.providers.psxdata.stocks", side_effect=RuntimeError("offline")),
+        ):
+            frame = get_stock_data("ABC", AppConfig(database_file=self.database, total_days=1, refresh_days=1))
         self.assertEqual(frame["close"].tolist(), [11])
 
     def test_plotter_still_renders_selected_prices_and_intraday_range(self):

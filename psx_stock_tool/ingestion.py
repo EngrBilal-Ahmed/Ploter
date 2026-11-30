@@ -33,6 +33,12 @@ class IngestionSummary:
     updated: int = 0
     skipped: int = 0
 
+    def add(self, other):
+        self.total_rows += other.total_rows
+        self.inserted += other.inserted
+        self.updated += other.updated
+        self.skipped += other.skipped
+
     def __str__(self):
         return (
             f"Total rows processed: {self.total_rows}; inserted: {self.inserted}; "

@@ -16,7 +16,7 @@ class AppConfig:
     stock_names: list[str] = field(default_factory=lambda: ["GLAXO"])
     total_days: int = 120
     price_graphs: str = "CLOH"
-    refresh_days: int = 1
+    refresh_days: int = 0
     database_file: str = "stock_data.db"
 
     def selected_price_graphs(self):

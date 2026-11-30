@@ -10,49 +10,46 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import psxdata
-
 from psx_stock_tool.config import AppConfig
 from psx_stock_tool.database import initialize_database
-from psx_stock_tool.ingestion import IngestionSummary, cache_api_prices
+from psx_stock_tool.ingestion import IngestionSummary
+from psx_stock_tool.price_sync import DEFAULT_HISTORY_START, DEFAULT_WORKERS, fetch_price_ranges, plan_price_fetches
+from psx_stock_tool.providers import market_today
 
 
-def sync_psxdata(database_file="stock_data.db", symbols=None, *, start_date=None, end_date=None):
+def sync_psxdata(
+    database_file="stock_data.db", symbols=None, *, start_date=None, end_date=None,
+    refresh_days=0, workers=DEFAULT_WORKERS,
+):
     """Sync cached/explicit symbols; raise on failure so callers can stop analysis."""
-    end_date = date.today() if end_date is None else end_date
+    end_date = market_today() if end_date is None else end_date
     if start_date is not None and start_date > end_date:
         raise ValueError("start_date must not be after end_date")
     summary = IngestionSummary()
-    with closing(sqlite3.connect(database_file)) as connection:
+    errors = []
+    with closing(sqlite3.connect(database_file, timeout=30)) as connection:
         initialize_database(connection)
-        latest_dates = dict(connection.execute(
-            "SELECT symbol, MAX(date) FROM stock_prices GROUP BY symbol"
-        ))
-        selected = latest_dates if symbols is None else symbols
-        selected = list(dict.fromkeys(symbol.strip().upper() for symbol in selected))
-        if not selected or any(not symbol for symbol in selected):
+        if symbols is None:
+            dates = dict(connection.execute("SELECT symbol, MIN(date) FROM stock_prices GROUP BY symbol"))
+        else:
+            selected = dict.fromkeys(symbol.strip().upper() for symbol in symbols)
+            dates = {symbol: connection.execute(
+                "SELECT MIN(date) FROM stock_prices WHERE symbol = ?", (symbol,),
+            ).fetchone()[0] for symbol in selected}
+        if not dates or "" in dates:
             raise ValueError("No symbols to synchronize; import CSV data or supply --symbols")
-        for symbol in selected:
-            latest = latest_dates.get(symbol)
-            # Refresh the latest candle as well, including a possibly incomplete session.
-            fetch_start = date.fromisoformat(latest) if latest is not None else start_date
-            if start_date is not None and fetch_start is not None:
-                fetch_start = max(start_date, fetch_start)
-            if fetch_start is not None and fetch_start > end_date:
-                continue
-            print(f"{symbol}: fetching {fetch_start or 'earliest available'} through {end_date}")
-            downloaded = psxdata.stocks(
-                symbol, start=fetch_start, end=end_date, cache=False
-            )
-            with connection:
-                result = cache_api_prices(
-                    connection, downloaded, symbol, fetch_start or date.min, end_date
-                )
-            summary.total_rows += result.total_rows
-            summary.inserted += result.inserted
-            summary.updated += result.updated
-            summary.skipped += result.skipped
-            print(f"{symbol}: {result}")
+        starts = {
+            symbol: start_date or (date.fromisoformat(day) if day else DEFAULT_HISTORY_START)
+            for symbol, day in dates.items()
+        }
+        plans = plan_price_fetches(connection, starts, end_date, refresh_days)
+        for plan, result, error in fetch_price_ranges(connection, plans, workers=workers, progress=print):
+            summary.add(result)
+            print(f"{plan.symbol}: {result}")
+            if error is not None:
+                errors.append(f"{plan.symbol}: {error}")
+    if errors:
+        raise RuntimeError("; ".join(dict.fromkeys(errors)))
     return summary
 
 
@@ -60,12 +57,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", default=AppConfig().database_file, help="SQLite cache path")
     parser.add_argument("--symbols", nargs="+", help="Symbols (default: all cached symbols)")
-    parser.add_argument("--start", type=date.fromisoformat, help="Initial history date (YYYY-MM-DD)")
+    parser.add_argument("--start", type=date.fromisoformat, help="First date to check (YYYY-MM-DD)")
     parser.add_argument("--end", type=date.fromisoformat, help="Last date (default: today)")
+    parser.add_argument("--refresh-days", type=int, default=0, help="Re-fetch recent calendar days (default: 0)")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Parallel range downloads (1-16)")
     args = parser.parse_args(argv)
     try:
         summary = sync_psxdata(
-            args.database, args.symbols, start_date=args.start, end_date=args.end
+            args.database, args.symbols, start_date=args.start, end_date=args.end,
+            refresh_days=args.refresh_days, workers=args.workers,
         )
     except Exception as error:
         parser.exit(1, f"PSX synchronization failed: {error}\n")
