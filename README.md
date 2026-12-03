@@ -16,7 +16,7 @@ There are three independent runnable interfaces; they can run at the same time:
 |---|---|---|
 | `python Numpy.py` | `http://127.0.0.1:8080` | Original stock selector with Matplotlib price/range windows |
 | `python PumpDashboard.py` | `http://127.0.0.1:8081` | Eligible-stock circuit and volume surveillance |
-| `python NumpyDashboard.py` | `http://127.0.0.1:8082` | Browser-based OHLC, intraday range and volume with linked zoom |
+| `python IntradayDashboard.py` | `http://127.0.0.1:8082` | Browser-based OHLC, intraday range and volume with linked zoom |
 
 ## Use the GUI
 
@@ -281,28 +281,36 @@ and [time-ordered validation with gaps](https://scikit-learn.org/stable/modules/
 ## NumPy-style intraday range dashboard
 
 ```powershell
-python NumpyDashboard.py
+python IntradayDashboard.py
 ```
 
 Open `http://127.0.0.1:8082`. This is a separate dashboard; the original
 `Numpy.py` Matplotlib workflow and `PumpDashboard.py` remain available.
-Optional arguments: `--port 8083`, `--database path\to\cache.db`, and `--no-browser`.
+Optional arguments: `--port 8083`, `--database path\to\cache.db`,
+`--eligible-file data\Eligible-Scrips-REG.xml`, and `--no-browser`.
 
-Paste symbols (including Excel cells) and click **Apply stock list**, choose the
-stocks to compare, and click **Show cached charts**. Saved and pasted multiline
-lists display inline, separated by commas; longer lists wrap and grow without an
-internal scrollbar. The stock-list text is shared
-with the original plotter through SQLite. The dashboard initially reads cached
-data only and is not restricted to the PumpDashboard eligibility XML.
-The comparison table shows each stock's latest session, latest/maximum/average
-intraday range percentage, close and volume. Select a row or use the alphabetically
-sorted **Stock to chart** dropdown to view that stock's history and daily-session
-details. The dashboard uses the available browser width with small responsive
-edge spacing, including on 1920 x 1080 displays and half-screen windows.
+Choose a scope: **Stocks to compare** from your personal list, **All eligible
+stocks**, a PSX **Index**, or a **Sector**. Choosing an index or sector replaces
+the other scope and includes only stocks in the eligibility XML. The personal
+list can still contain any symbol: paste symbols (including Excel cells) and
+click **Apply stock list** to save them in the SQLite cache shared with the
+original plotter. Saving or changing the selection does not plot anything.
 
-Use the **Price chart** radio buttons to switch between **Line graph** (the
-default, preserving selectable Open/High/Low/Close lines and minimum/maximum
-annotations) and **OHLC candlesticks**. Candlestick mode reuses PumpDashboard's
+Click **Refresh sectors & indices** to load or update classifications from the
+[PSX stock screener](https://dps.psx.com.pk/screener). The dashboard reuses the
+last successful snapshot from SQLite on subsequent visits, even offline, and
+shows how many eligible stocks PSX classified. Stocks without classifications
+are still included in **All eligible stocks**.
+
+Click **Plot cached charts** to load the comparison table for the chosen scope.
+Opening the page does not load any price history or contact PSX. The table shows
+sector, indices, latest session, latest/maximum/average intraday range
+percentage, close and volume. Select a row or use **Stock to chart** to load
+that individual stock's history and daily-session details.
+
+Use the **Price chart** radio buttons to switch between **Line** (with selectable
+Open/High/Low/Close lines and minimum/maximum annotations) and **Candlesticks**
+(the default). Candlestick mode reuses PumpDashboard's
 green/red candles, dashed upper/lower circuit estimates, and orange upper-touch
 and purple lower-touch circles, with the same legend and axis tooltips.
 Switching modes does not fetch data and retains the linked zoom and line choices.

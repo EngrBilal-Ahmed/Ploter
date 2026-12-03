@@ -4,35 +4,19 @@ import sqlite3
 
 import pandas as pd
 
-from .database import initialize_database
+from .database import initialize_database, load_app_setting, save_app_setting
 from .price_sync import fetch_price_ranges, plan_price_fetches
 from .providers import market_today
 
 
 def load_stock_list(database_file):
     """Return the stock-list text saved by the GUI, if there is one."""
-    with closing(sqlite3.connect(database_file)) as connection, connection:
-        initialize_database(connection)
-        row = connection.execute(
-            "SELECT setting_value FROM app_settings WHERE setting_key = ?",
-            ("stock_list",),
-        ).fetchone()
-    return row[0] if row else None
+    return load_app_setting(database_file, "stock_list")
 
 
 def save_stock_list(stock_list, database_file):
     """Save the raw GUI stock-list text without changing its pasted format."""
-    with closing(sqlite3.connect(database_file)) as connection, connection:
-        initialize_database(connection)
-        connection.execute(
-            """
-            INSERT INTO app_settings (setting_key, setting_value)
-            VALUES (?, ?)
-            ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value
-            """,
-            ("stock_list", stock_list),
-        )
-        connection.commit()
+    save_app_setting(database_file, "stock_list", stock_list)
 
 
 def clean_price_data(df, stock_name):

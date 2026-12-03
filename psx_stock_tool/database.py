@@ -1,5 +1,6 @@
 """SQLite schema migration and bulk storage shared by all price writers."""
 
+from contextlib import closing
 from datetime import datetime, timezone
 import sqlite3
 
@@ -107,6 +108,28 @@ def initialize_database(connection):
         ) WITHOUT ROWID
         """
     )
+
+
+def load_app_setting(database_file, key):
+    with closing(sqlite3.connect(database_file)) as connection, connection:
+        initialize_database(connection)
+        row = connection.execute(
+            "SELECT setting_value FROM app_settings WHERE setting_key = ?", (key,),
+        ).fetchone()
+    return row[0] if row else None
+
+
+def save_app_setting(database_file, key, value):
+    with closing(sqlite3.connect(database_file)) as connection, connection:
+        initialize_database(connection)
+        connection.execute(
+            """
+            INSERT INTO app_settings (setting_key, setting_value)
+            VALUES (?, ?)
+            ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value
+            """,
+            (key, value),
+        )
 
 
 def migrate_price_table(connection):

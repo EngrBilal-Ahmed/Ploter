@@ -14,10 +14,54 @@ from .providers import market_today
 from .surveillance import SignalConfig, analyze_circuits
 
 
-def load_intraday_history(database_file, symbols, days, circuit_config=SignalConfig()):
-    """Read each symbol's last calendar-day window without downloading prices."""
+def _validate_history_days(days):
     if not isinstance(days, int) or days < 1:
         raise ValueError("History days must be a whole number of at least 1")
+
+
+def load_intraday_overview(database_file, symbols, days):
+    """Summarize each symbol's cached window without building its chart history."""
+    _validate_history_days(days)
+    with closing(sqlite3.connect(database_file)) as connection, connection:
+        initialize_database(connection)
+        connection.row_factory = sqlite3.Row
+        connection.execute(
+            "CREATE TEMP TABLE requested_symbols (position INTEGER PRIMARY KEY, symbol TEXT NOT NULL)"
+        )
+        connection.executemany(
+            "INSERT INTO requested_symbols VALUES (?, ?)", enumerate(dict.fromkeys(symbols)),
+        )
+        rows = connection.execute(
+            """
+            WITH latest AS MATERIALIZED (
+                SELECT requested.*, (
+                    SELECT MAX(date) FROM stock_prices
+                    WHERE symbol = requested.symbol AND date <= ?
+                ) AS date
+                FROM requested_symbols AS requested
+            )
+            SELECT latest.symbol, latest.date, COUNT(*) AS sessions, last.close, last.volume,
+                   (last.high - last.low) / NULLIF(last.low, 0) * 100.0 AS intraday_range_percent,
+                   MAX((price.high - price.low) / NULLIF(price.low, 0) * 100.0) AS max_range,
+                   AVG((price.high - price.low) / NULLIF(price.low, 0) * 100.0) AS average_range
+            FROM latest
+            JOIN stock_prices AS last ON last.symbol = latest.symbol AND last.date = latest.date
+            JOIN stock_prices AS price ON price.symbol = latest.symbol
+                AND price.date BETWEEN DATE(latest.date, ?) AND latest.date
+            GROUP BY latest.position
+            ORDER BY latest.position
+            """,
+            (market_today().isoformat(), f"-{days - 1} days"),
+        ).fetchall()
+    return [
+        {key: _number(value) if isinstance(value, float) else value for key, value in dict(row).items()}
+        for row in rows
+    ]
+
+
+def load_intraday_history(database_file, symbols, days, circuit_config=SignalConfig()):
+    """Read each symbol's last calendar-day window without downloading prices."""
+    _validate_history_days(days)
     frames = {}
     today = market_today().isoformat()
     with closing(sqlite3.connect(database_file)) as connection, connection:
