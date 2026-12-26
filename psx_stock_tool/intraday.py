@@ -98,18 +98,6 @@ def _number(value):
     return float(value) if pd.notna(value) and math.isfinite(value) else None
 
 
-def session_rows(frame):
-    """Make daily-session records safe for NiceGUI tables and JSON."""
-    return [
-        {"date": row["date"].strftime("%Y-%m-%d"), **{
-            column: _number(row[column])
-            for column in ("open", "high", "low", "close", "daily_range",
-                           "intraday_range_percent", "volume")
-        }}
-        for _, row in frame.iterrows()
-    ]
-
-
 def intraday_chart_options(frame, price_graphs, *, price_view="line"):
     """Link price, daily range and volume through both shared zoom controls."""
     if price_view not in ("line", "candlestick"):

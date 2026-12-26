@@ -10,9 +10,8 @@ from .config import AppConfig, PRICE_GRAPH_OPTIONS
 from .data import get_stock_frames, load_stock_list, save_stock_list
 from .eligibility import DEFAULT_ELIGIBLE_FILE, load_eligible_stocks
 from .gui import DEFAULT_STOCKS, parse_stock_symbols
-from .intraday import intraday_chart_options, load_intraday_history, load_intraday_overview, session_rows
+from .intraday import intraday_chart_options, load_intraday_history, load_intraday_overview
 from .stock_classifications import load_stock_classifications, refresh_stock_classifications
-from .surveillance import SignalConfig
 
 
 def _columns(names):
@@ -23,11 +22,10 @@ def _columns(names):
 
 
 async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE_FILE):
-    circuit_defaults = SignalConfig()
     active = {
         "eligible": [], "classifications": {}, "indices": {}, "sectors": {},
         "rows": [], "symbol": None, "frame": None, "history_days": None,
-        "busy": False, "circuit_config": circuit_defaults,
+        "busy": False,
     }
     ui.colors(primary="#2563eb", secondary="#0f766e", accent="#f97316")
     ui.add_head_html(
@@ -49,12 +47,15 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
 
         with ui.card().classes("w-full rounded-xl p-5 gap-3"):
             # ui.label("Stocks and graph settings").classes("text-lg font-semibold")
-            stock_input = ui.textarea("Stock list",
-                                      placeholder="Paste comma-separated symbols or cells from Excel", ).props(
-                "rows=1 autogrow").classes("intraday-stock-list w-full")
-            apply_stocks = ui.button("Apply stock list", icon="checklist").props("outline")
-            selected = ui.select([], value=[], multiple=True, with_input=True,
-                                 label="Stocks to compare", ).props("use-chips").classes("w-full")
+            with ui.element("div").classes("grid w-full grid-cols-1 items-start gap-4 sm:grid-cols-2"):
+                with ui.column().classes("min-w-0 gap-2"):
+                    stock_input = ui.textarea(
+                        "Stock list", placeholder="Paste comma-separated symbols or cells from Excel",
+                    ).props("outlined rows=1 autogrow").classes("intraday-stock-list w-full")
+                    apply_stocks = ui.button("Apply stock list", icon="checklist").props("outline")
+                selected = ui.select(
+                    [], value=[], multiple=True, with_input=True, label="Stocks to compare",
+                ).props("outlined use-chips").classes("w-full min-w-0")
             with ui.row().classes("w-full items-center gap-4"):
                 all_eligible = ui.checkbox("All eligible stocks")
                 index_filter = ui.select(
@@ -91,22 +92,7 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
             #     "No automatic API requests."
             # ).classes("text-sm text-slate-500")
 
-        with ui.expansion("Candlestick circuit settings and limitations", icon="tune", ).classes(
-                "w-full bg-white rounded") as circuit_settings:
-            with ui.row().classes("items-end gap-4"):
-                limit_pct = ui.number("Circuit (%)", value=circuit_defaults.limit_pct, min=0.1, max=99, step=0.5, )
-                min_move = ui.number("Minimum move (Rs)", value=circuit_defaults.min_move, min=0.01, step=0.01, )
-                apply_circuits = ui.button("Apply circuit settings", icon="tune")
-            ui.label(
-                "Same indicative rules as PumpDashboard: LDCP +/- max(minimum move, LDCP x circuit %), "
-                "within Rs 0.02. Dashed lines are upper/lower estimates; orange/purple circles mark "
-                "upper/lower touches. Missing/nonpositive LDCP falls back to the preceding cached close; "
-                "without a usable reference no limit is inferred. The selected rule applies to all displayed "
-                "history, not historical PSX rule changes or special scrip rules. Corporate actions may "
-                "distort estimates. Daily candles cannot confirm an order-book lock or trade sequence."
-            ).classes("text-sm text-amber-800")
         line_settings.set_visibility(price_view.value == "line")
-        circuit_settings.set_visibility(price_view.value == "candlestick")
 
         status = ui.label("Choose stocks, then click Plot cached charts.").classes("text-slate-700")
         errors = ui.textarea("Fetch errors / empty responses").props("readonly").classes("w-full")
@@ -134,19 +120,10 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
             "A zero low has no defined percentage. Missing volume stays blank, not zero. "
             "The range does not establish trade order, achievable profit, or a buy/sell signal."
         ).classes("text-sm text-amber-800")
-        ui.label("Daily session details (newest first)").classes("text-lg font-semibold")
-        sessions = ui.table(
-            columns=_columns([
-                ("date", "Date"), ("open", "Open"), ("high", "High"), ("low", "Low"),
-                ("close", "Close"), ("daily_range", "High - Low (Rs.)"),
-                ("intraday_range_percent", "Intraday range %"), ("volume", "Volume"),
-            ]), rows=[], row_key="date", pagination=15,
-        ).classes("w-full")
 
     controls = [
         stock_input, apply_stocks, refresh_metadata, history_days, refresh_days,
-        cached_button, fetch_button, selection, price_view, limit_pct, min_move,
-        apply_circuits, *price_lines.values(),
+        cached_button, fetch_button, selection, price_view, *price_lines.values(),
     ]
 
     def selected_symbols():
@@ -201,16 +178,11 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
             raise ValueError("History must be a whole number of at least 1.")
         if refresh is None or not float(refresh).is_integer() or refresh < 0:
             raise ValueError("Refresh days must be a whole number of at least 0.")
-        config = AppConfig(
+        return AppConfig(
             stock_names=symbols, total_days=int(history), refresh_days=int(refresh),
             price_graphs="".join(key for key, checkbox in price_lines.items() if checkbox.value),
             database_file=database_file,
         )
-        circuit_config = (
-            SignalConfig(limit_pct=float(limit_pct.value), min_move=float(min_move.value))
-            if price_view.value == "candlestick" else active["circuit_config"]
-        )
-        return config, circuit_config
 
     def rounded_rows(rows):
         return [
@@ -272,13 +244,11 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
         } if preserve_zoom and previous_zoom else {}
         chart.options.clear()
         line_settings.set_visibility(price_view.value == "line")
-        circuit_settings.set_visibility(price_view.value == "candlestick")
         if frame is None:
             detail.set_text(
                 "No stock plotted." if active["history_days"] is None
                 else "No cached history for the selected stocks. Fetch data or change the stock selection."
             )
-            sessions.rows = []
         else:
             graphs = [
                 PRICE_GRAPH_OPTIONS[key]
@@ -292,27 +262,25 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
                 f"{symbol} | {frame.iloc[0]['date']:%Y-%m-%d} to {latest['date']:%Y-%m-%d} | "
                 f"{len(frame)} sessions | Close Rs. {latest['close']:.2f} | cached daily data"
             )
-            sessions.rows = rounded_rows(session_rows(frame.iloc[::-1]))
         chart.update()
-        sessions.update()
 
-    async def read_chart(symbol, days, circuit_config):
+    async def read_chart(symbol, days):
         frames = await run.io_bound(
-            load_intraday_history, database_file, [symbol], days, circuit_config,
+            load_intraday_history, database_file, [symbol], days,
         )
         return frames.get(symbol)
 
-    async def read_cache(config, circuit_config):
+    async def read_cache(config):
         rows = await run.io_bound(
             load_intraday_overview, database_file, config.stock_names, config.total_days,
         )
         available = {row["symbol"] for row in rows}
         options = sorted(available)
         symbol = selection.value if selection.value in available else next(iter(options), None)
-        frame = await read_chart(symbol, config.total_days, circuit_config) if symbol else None
+        frame = await read_chart(symbol, config.total_days) if symbol else None
         active.update(
             rows=rounded_rows(rows), symbol=symbol, frame=frame,
-            history_days=config.total_days, circuit_config=circuit_config,
+            history_days=config.total_days,
         )
         selection.set_options(options, value=symbol)
         update_watch()
@@ -332,7 +300,7 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
             return
         set_busy(True)
         try:
-            frame = await read_chart(symbol, active["history_days"], active["circuit_config"])
+            frame = await read_chart(symbol, active["history_days"])
             active.update(symbol=symbol, frame=frame)
             show_symbol()
         except (sqlite3.Error, ValueError, OverflowError) as error:
@@ -350,7 +318,7 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
         if active["busy"]:
             return
         try:
-            config, circuit_config = read_config()
+            config = read_config()
         except (TypeError, ValueError) as error:
             ui.notify(str(error), type="negative")
             return
@@ -358,7 +326,7 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
         errors.set_visibility(False)
         status.set_text("Reading SQLite; no API requests...")
         try:
-            status.set_text(await read_cache(config, circuit_config))
+            status.set_text(await read_cache(config))
         except (sqlite3.Error, ValueError, OverflowError) as error:
             status.set_text(f"Could not load cached history: {error}")
             ui.notify(str(error), type="negative")
@@ -369,7 +337,7 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
         if active["busy"]:
             return
         try:
-            config, circuit_config = read_config()
+            config = read_config()
         except (TypeError, ValueError) as error:
             ui.notify(str(error), type="negative")
             return
@@ -387,7 +355,7 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
                 errors.set_value("\n".join(failures))
                 errors.set_visibility(True)
                 ui.notify("Some data could not be fetched; see errors and cached session dates.", type="warning")
-            message = await read_cache(config, circuit_config)
+            message = await read_cache(config)
             status.set_text(
                 (f"Fetch finished with {len(failures)} error(s) / empty result(s). "
                  if failures else "Fetch finished. ") + message
@@ -456,7 +424,6 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
     refresh_metadata.on_click(refresh_classifications)
     cached_button.on_click(load_selected)
     fetch_button.on_click(fetch_selected)
-    apply_circuits.on_click(load_selected)
 
     set_busy(True)
     await ui.context.client.connected()

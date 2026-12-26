@@ -20,7 +20,7 @@ from psx_stock_tool.database import initialize_database
 from psx_stock_tool.ingestion import cache_api_prices
 from psx_stock_tool.providers import PriceRouter
 from psx_stock_tool.intraday import (
-    intraday_chart_options, load_intraday_history, load_intraday_overview, session_rows,
+    intraday_chart_options, load_intraday_history, load_intraday_overview,
 )
 from psx_stock_tool.stock_classifications import (
     StockClassification, load_stock_classifications, refresh_stock_classifications,
@@ -123,9 +123,10 @@ class IntradayDataTests(unittest.TestCase):
         self.assertEqual([row["symbol"] for row in rows], ["DEF", "ABC"])
         for row in rows:
             frame = frames[row["symbol"]]
-            latest = session_rows(frame.tail(1))[0]
+            latest = frame.iloc[-1]
             self.assertEqual(row["sessions"], len(frame))
-            for key in ("date", "close", "volume", "intraday_range_percent"):
+            self.assertEqual(row["date"], latest["date"].strftime("%Y-%m-%d"))
+            for key in ("close", "volume", "intraday_range_percent"):
                 self.assertEqual(row[key], latest[key])
             self.assertAlmostEqual(row["max_range"], frame["intraday_range_percent"].max())
             self.assertAlmostEqual(row["average_range"], frame["intraday_range_percent"].mean())
@@ -157,8 +158,6 @@ class IntradayDataTests(unittest.TestCase):
         self.assertEqual(volume["data"][0]["itemStyle"]["color"], "#16a34a")
         self.assertEqual(volume["data"][1]["itemStyle"]["color"], "#dc2626")
         self.assertIsNone(volume["data"][1]["value"])
-        self.assertIsNone(session_rows(frame)[1]["volume"])
-        json.dumps(session_rows(frame), allow_nan=False)
         self.assertEqual(
             [series["name"] for series in intraday_chart_options(frame, [])["series"]],
             ["Intraday range (%)", "Volume"],
@@ -429,7 +428,7 @@ class IntradayInteractionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(load_stock_list(database), "MISSING")
                 self.assertTrue(all(not table.rows for table in user.find(ui.table).elements))
 
-    async def test_circuit_settings_recalculate_cached_candles_without_fetching(self):
+    async def test_candlestick_view_keeps_fixed_circuits_without_settings_or_daily_table(self):
         from nicegui import ui
         from nicegui.testing import user_simulation
         from psx_stock_tool.intraday_dashboard import build_intraday_dashboard
@@ -441,6 +440,9 @@ class IntradayInteractionTests(unittest.IsolatedAsyncioTestCase):
                 cache_api_prices(
                     connection, prices(), "ABC", date(2025, 1, 1), date(2025, 1, 31),
                 )
+                connection.execute(
+                    "UPDATE stock_prices SET ldcp = 5 WHERE symbol = 'ABC' AND date = '2025-01-06'"
+                )
 
             async def page():
                 await build_intraday_dashboard(database)
@@ -451,33 +453,14 @@ class IntradayInteractionTests(unittest.IsolatedAsyncioTestCase):
                 await user.should_see("1 stock(s) selected for the next plot.", retries=100)
                 user.find("Plot cached charts").click()
                 await user.should_see("Loaded cached history for 1 stock(s).", retries=100)
-                settings = next(iter(
-                    user.find("Candlestick circuit settings and limitations").elements
-                ))
-                self.assertTrue(settings.visible)
-                user.find("Candlestick circuit settings and limitations").click()
-                user.find("Circuit (%)").clear().type("20")
-                user.find("Minimum move (Rs)").clear().type("2")
-                user.find("History (calendar days)").clear().type("1")
-                with patch("psx_stock_tool.providers.psxdata.stocks") as fetch:
-                    user.find("Apply circuit settings").click()
-                    await user.should_see("ABC | 2025-01-06 to 2025-01-06", retries=100)
-                    fetch.assert_not_called()
+                await user.should_not_see("Candlestick circuit settings and limitations")
+                await user.should_not_see("Daily session details (newest first)")
+                self.assertEqual(len(user.find(ui.table).elements), 1)
                 chart = next(iter(user.find(ui.echart).elements))
-                self.assertEqual(chart.options["series"][0]["type"], "candlestick")
-                self.assertEqual(chart.options["series"][1]["data"], [12])
-                self.assertEqual(chart.options["series"][2]["data"], [8])
-                user.find("Circuit (%)").clear().type("0")
-                user.find("Apply circuit settings").click()
-                await user.should_see("Invalid circuit or volume settings", retries=100)
-                self.assertEqual(chart.options["series"][1]["data"], [12])
-                user.find("Line").click()
-                self.assertFalse(settings.visible)
-                self.assertEqual(chart.options["series"][0]["name"], "High")
-                user.find("History (calendar days)").clear().type("120")
-                user.find("Plot cached charts").click()
-                await user.should_see("ABC | 2025-01-02 to 2025-01-06", retries=100)
-                self.assertEqual(len(chart.options["series"][0]["data"]), 3)
+                candles, upper, lower = chart.options["series"][:3]
+                self.assertEqual(candles["type"], "candlestick")
+                self.assertEqual(upper["data"], [None, 12.1, 6])
+                self.assertEqual(lower["data"], [None, 9.9, 4])
 
     async def test_fetch_reports_failures_keeps_cache_and_processes_other_stocks(self):
         from nicegui import ui

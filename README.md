@@ -291,10 +291,11 @@ Optional arguments: `--port 8083`, `--database path\to\cache.db`,
 
 Choose a scope: **Stocks to compare** from your personal list, **All eligible
 stocks**, a PSX **Index**, or a **Sector**. Choosing an index or sector replaces
-the other scope and includes only stocks in the eligibility XML. The personal
-list can still contain any symbol: paste symbols (including Excel cells) and
-click **Apply stock list** to save them in the SQLite cache shared with the
-original plotter. Saving or changing the selection does not plot anything.
+the other scope and includes only stocks in the eligibility XML. The **Stock
+list** box sits beside **Stocks to compare** on wider screens. Paste any symbols
+(including Excel cells) into **Stock list** and click **Apply stock list** below
+it to save them in the SQLite cache shared with the original plotter. Saving or
+changing the selection does not plot anything.
 
 Click **Refresh sectors & indices** to load or update classifications from the
 [PSX stock screener](https://dps.psx.com.pk/screener). The dashboard reuses the
@@ -306,7 +307,7 @@ Click **Plot cached charts** to load the comparison table for the chosen scope.
 Opening the page does not load any price history or contact PSX. The table shows
 sector, indices, latest session, latest/maximum/average intraday range
 percentage, close and volume. Select a row or use **Stock to chart** to load
-that individual stock's history and daily-session details.
+that individual stock's history. Hover over the graphs to see each day's values.
 
 Use the **Price chart** radio buttons to switch between **Line** (with selectable
 Open/High/Low/Close lines and minimum/maximum annotations) and **Candlesticks**
@@ -315,9 +316,7 @@ green/red candles, dashed upper/lower circuit estimates, and orange upper-touch
 and purple lower-touch circles, with the same legend and axis tooltips.
 Switching modes does not fetch data and retains the linked zoom and line choices.
 
-In candlestick mode, expand **Candlestick circuit settings and limitations** to
-change **Circuit (%)** and **Minimum move (Rs)**, then click **Apply circuit
-settings** to recalculate cached charts. Defaults match PumpDashboard:
+The intraday dashboard uses a fixed circuit estimate:
 `LDCP +/- max(Rs 1, LDCP * 10%)`, rounded to paisa, with Rs 0.02 touch tolerance.
 Missing/nonpositive LDCP falls back to the preceding cached close, including the
 session immediately before the displayed window; no valid reference means no
