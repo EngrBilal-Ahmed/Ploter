@@ -32,17 +32,23 @@ class SignalConfig:
             raise ValueError("Invalid circuit or volume settings")
 
 
-def analyze_circuits(prices, config=SignalConfig()):
-    """Calculate indicative limits and touches from each candle and prior close."""
-    frame = prices.sort_values("date").drop_duplicates("date", keep="last").copy()
+def estimated_circuit_move(reference, config):
+    return (reference * config.limit_pct / 100).clip(lower=config.min_move)
+
+
+def analyze_circuits(prices, config=SignalConfig(), *, by_symbol=False):
+    """Calculate indicative limits and touches, keeping symbols separate when grouped."""
+    keys = ["symbol", "date"] if by_symbol else ["date"]
+    frame = prices.sort_values(keys).drop_duplicates(keys, keep="last").copy()
     if frame.empty:
         return frame
     frame["date"] = pd.to_datetime(frame["date"])
     for column in ("open", "high", "low", "close", "volume", "ldcp"):
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
-    reference = frame["ldcp"].where(frame["ldcp"].gt(0), frame["close"].shift(1))
+    previous = frame.groupby("symbol", sort=False)["close"].shift() if by_symbol else frame["close"].shift()
+    reference = frame["ldcp"].where(frame["ldcp"].gt(0), previous)
     reference = reference.where(reference.gt(0))
-    move = (reference * config.limit_pct / 100).clip(lower=config.min_move)
+    move = estimated_circuit_move(reference, config)
     frame["upper_limit"] = (reference + move).round(2)
     frame["lower_limit"] = (reference - move).clip(lower=0).round(2)
     for side, price in (("upper", "high"), ("lower", "low")):

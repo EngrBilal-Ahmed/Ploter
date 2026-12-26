@@ -10,8 +10,44 @@ from .config import AppConfig, PRICE_GRAPH_OPTIONS
 from .data import get_stock_frames, load_stock_list, save_stock_list
 from .eligibility import DEFAULT_ELIGIBLE_FILE, load_eligible_stocks
 from .gui import DEFAULT_STOCKS, parse_stock_symbols
-from .intraday import intraday_chart_options, load_intraday_history, load_intraday_overview
+from .intraday import (
+    FLIP_SESSIONS, FREQUENT_CIRCUIT_MIN, FREQUENT_CIRCUIT_SHARE, GIVEBACK_STEPS,
+    INTRADAY_CIRCUITS, MAX_AVERAGE_TO_MEDIAN, PATTERN_SESSIONS, RANGE_SPIKE_MIN_SESSIONS,
+    ROUND_TRIP_SESSIONS, RUNUP_STEPS, UPPER_FADE_MIN,
+    intraday_chart_options, load_intraday_history, load_intraday_overview, screen_intraday_overview,
+)
 from .stock_classifications import load_stock_classifications, refresh_stock_classifications
+
+
+_SCREENS = {
+    "upper_run": ("Consecutive upper closes", "At least two consecutive closes at the estimated upper circuit."),
+    "lower_run": ("Consecutive lower closes", "At least two consecutive closes at the estimated lower circuit."),
+    "circuit_flip": (
+        "Upper/lower circuit flips", f"A close at one limit followed by the opposite limit within {FLIP_SESSIONS} sessions.",
+    ),
+    "frequent_circuit": (
+        "Frequent circuit closes",
+        f"At least {FREQUENT_CIRCUIT_MIN} closes at either limit and at least {FREQUENT_CIRCUIT_SHARE:.0%} of recent sessions.",
+    ),
+    "flat_circuit": (
+        "Near-flat limit candles",
+        f"All four OHLC prices within Rs {INTRADAY_CIRCUITS.tolerance:g} of the same estimated limit on a session.",
+    ),
+    "upper_fade": (
+        "Repeated failed upper touches",
+        f"At least {UPPER_FADE_MIN} upper-limit touches that closed at or below the reference price.",
+    ),
+    "runup_giveback": (
+        "Run-up and sharp giveback",
+        f"A rise of at least {RUNUP_STEPS:g} circuit steps followed by a fall of at least {GIVEBACK_STEPS:g} steps, "
+        f"each within {ROUND_TRIP_SESSIONS} sessions. Step sizes use the prices at the start and peak, respectively.",
+    ),
+    "range_spike": (
+        "Spike-driven averages",
+        f"Average range exceeds {MAX_AVERAGE_TO_MEDIAN:g} times the median across the plotted history "
+        f"with {RANGE_SPIKE_MIN_SESSIONS}+ valid daily ranges.",
+    ),
+}
 
 
 def _columns(names):
@@ -97,14 +133,37 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
         status = ui.label("Choose stocks, then click Plot cached charts.").classes("text-slate-700")
         errors = ui.textarea("Fetch errors / empty responses").props("readonly").classes("w-full")
         errors.set_visibility(False)
+        with ui.card().classes("w-full rounded-xl gap-1"):
+            ui.label("Comparison filters").classes("font-semibold")
+            ui.label("Exclude stocks with these patterns:").classes("text-sm text-slate-600")
+            with ui.element("div").classes("grid w-full grid-cols-1 gap-x-4 sm:grid-cols-2 lg:grid-cols-3"):
+                screen_controls = {
+                    key: ui.checkbox(label).tooltip(explanation)
+                    for key, (label, explanation) in _SCREENS.items()
+                }
+            ui.label(
+                f"Price patterns use up to the last {PATTERN_SESSIONS} cached sessions in the plotted history. "
+                "Estimated circuit closes do not confirm order-book locks."
+            ).classes("text-sm text-slate-600")
+            ui.label(
+                "Sort by Median range % (highest first) to compare typical movement."
+            ).classes("text-sm text-slate-600")
+            filter_summary = ui.label("Load cached history to screen stocks.").classes("text-sm text-slate-600")
         watch = ui.table(
-            columns=_columns([
-                ("symbol", "Symbol"), ("sector", "Sector"), ("indices", "Indices"),
-                ("date", "Last stored session"), ("sessions", "Sessions"),
-                ("close", "Close (Rs.)"), ("intraday_range_percent", "Last range %"),
-                ("max_range", "Max range %"), ("average_range", "Average range %"),
-                ("volume", "Last volume"),
-            ]), rows=[], row_key="symbol", selection="single", pagination=10, ).classes("w-full")
+            columns=[
+                *_columns([
+                    ("symbol", "Symbol"), ("sector", "Sector"),
+                    ("date", "Last stored session"), ("sessions", "Sessions"),
+                    ("close", "Close (Rs.)"), ("intraday_range_percent", "Last range %"),
+                    ("max_range", "Max range %"), ("average_range", "Average range %"),
+                    ("median_range", "Median range %"), ("volume", "Last volume"),
+                ]),
+                {
+                    "name": "screen_labels", "field": "screen_labels", "label": "Screen flags", "align": "left",
+                    "style": "white-space: normal; min-width: 10rem; max-width: 16rem",
+                },
+                *_columns([("indices", "Indices")]),
+            ], rows=[], row_key="symbol", selection="single", pagination=10, ).classes("w-full")
         with ui.row().classes("w-full items-end gap-4"):
             selection = ui.select([], label="Stock to chart", with_input=True).classes("w-64")
             reset_zoom = ui.button("Reset linked zoom", icon="zoom_out_map").props("outline")
@@ -124,6 +183,7 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
     controls = [
         stock_input, apply_stocks, refresh_metadata, history_days, refresh_days,
         cached_button, fetch_button, selection, price_view, *price_lines.values(),
+        *screen_controls.values(),
     ]
 
     def selected_symbols():
@@ -194,16 +254,38 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
         watch.selected = [row for row in watch.rows if row["symbol"] == active["symbol"]]
         watch.update()
 
-    def update_watch():
-        rows = []
-        for row in active["rows"]:
+    def matching_rows(rows):
+        return screen_intraday_overview(
+            rows, (key for key, checkbox in screen_controls.items() if checkbox.value),
+        )
+
+    def update_watch(rows):
+        display_rows = []
+        for row in rows:
             stock = active["classifications"].get(row["symbol"])
-            rows.append({
+            display_rows.append({
                 **row, "sector": stock.sector if stock else "",
                 "indices": ", ".join(stock.indices) if stock else "",
+                "screen_labels": ", ".join(
+                    label for key, (label, _) in _SCREENS.items() if key in row["screen_flags"]
+                ),
             })
-        watch.rows = rows
+        watch.rows = rounded_rows(display_rows)
         highlight_charted_symbol()
+        if active["history_days"] is not None:
+            filter_summary.set_text(f"Showing {len(rows)} of {len(active['rows'])} loaded stock(s).")
+
+    def comparison_filters_changed():
+        if active["busy"]:
+            return
+        rows = matching_rows(active["rows"])
+        options = sorted(row["symbol"] for row in rows)
+        if active["symbol"] not in options:
+            active.update(symbol=None, frame=None)
+        selection.set_options(options, value=active["symbol"])
+        update_watch(rows)
+        if active["symbol"] is None:
+            show_symbol()
 
     def show_classifications(snapshot):
         active["classifications"] = snapshot.stocks if snapshot else {}
@@ -226,7 +308,7 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
             control.set_options(sorted(groups), value=value)
             cleared = cleared or (previous is not None and value is None)
         update_scope()
-        update_watch()
+        update_watch(matching_rows(active["rows"]))
         if snapshot is None:
             metadata_status.set_text("Click Refresh sectors & indices to load PSX classifications.")
         else:
@@ -245,10 +327,15 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
         chart.options.clear()
         line_settings.set_visibility(price_view.value == "line")
         if frame is None:
-            detail.set_text(
-                "No stock plotted." if active["history_days"] is None
-                else "No cached history for the selected stocks. Fetch data or change the stock selection."
-            )
+            if active["history_days"] is None:
+                detail.set_text("No stock plotted.")
+            elif active["rows"] and symbol is None:
+                detail.set_text(
+                    "Choose a stock to chart from the comparison." if selection.options
+                    else "No stocks match the active filters. Uncheck a filter or load a longer history."
+                )
+            else:
+                detail.set_text("No cached history for the selected stocks. Fetch data or change the stock selection.")
         else:
             graphs = [
                 PRICE_GRAPH_OPTIONS[key]
@@ -275,15 +362,16 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
             load_intraday_overview, database_file, config.stock_names, config.total_days,
         )
         available = {row["symbol"] for row in rows}
-        options = sorted(available)
-        symbol = selection.value if selection.value in available else next(iter(options), None)
+        shown = matching_rows(rows)
+        options = sorted(row["symbol"] for row in shown)
+        symbol = selection.value if selection.value in options else next(iter(options), None)
         frame = await read_chart(symbol, config.total_days) if symbol else None
         active.update(
-            rows=rounded_rows(rows), symbol=symbol, frame=frame,
+            rows=rows, symbol=symbol, frame=frame,
             history_days=config.total_days,
         )
         selection.set_options(options, value=symbol)
-        update_watch()
+        update_watch(shown)
         show_symbol()
         missing = [symbol for symbol in config.stock_names if symbol not in available]
         if len(missing) > 12:
@@ -403,6 +491,8 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
     sector_filter.on_value_change(lambda: scope_changed(sector_filter))
     selection.on_value_change(chart_selection_changed)
     price_view.on_value_change(lambda: show_symbol(preserve_zoom=True))
+    for checkbox in screen_controls.values():
+        checkbox.on_value_change(comparison_filters_changed)
 
     def remember_zoom(event):
         payload = (event.args.get("batch") or [event.args])[0]

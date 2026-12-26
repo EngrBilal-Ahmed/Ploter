@@ -20,7 +20,7 @@ from psx_stock_tool.database import initialize_database
 from psx_stock_tool.ingestion import cache_api_prices
 from psx_stock_tool.providers import PriceRouter
 from psx_stock_tool.intraday import (
-    intraday_chart_options, load_intraday_history, load_intraday_overview,
+    intraday_chart_options, load_intraday_history, load_intraday_overview, screen_intraday_overview,
 )
 from psx_stock_tool.stock_classifications import (
     StockClassification, load_stock_classifications, refresh_stock_classifications,
@@ -37,6 +37,15 @@ def prices():
         "open": [10.0, 11.0, 12.0], "high": [12.0, 13.0, 14.0],
         "low": [10.0, 10.0, 10.0], "close": [11.0, 10.0, 13.0],
         "volume": [100, None, 300],
+    })
+
+
+def price_path(closes, *, volume=100):
+    opens = [closes[0], *closes[:-1]]
+    return pd.DataFrame({
+        "date": pd.bdate_range("2025-01-02", periods=len(closes)),
+        "open": opens, "high": list(map(max, opens, closes)), "low": list(map(min, opens, closes)),
+        "close": closes, "volume": volume,
     })
 
 
@@ -117,8 +126,8 @@ class IntradayDataTests(unittest.TestCase):
             patch("psx_stock_tool.providers.psxdata.stocks") as fetch,
         ):
             symbols = ["DEF", "MISSING", "ABC", "FUTURE", "ABC"]
-            rows = load_intraday_overview(self.database, symbols, 4)
-            frames = load_intraday_history(self.database, symbols, 4)
+            rows = load_intraday_overview(self.database, symbols, 5)
+            frames = load_intraday_history(self.database, symbols, 5)
             fetch.assert_not_called()
         self.assertEqual([row["symbol"] for row in rows], ["DEF", "ABC"])
         for row in rows:
@@ -128,9 +137,73 @@ class IntradayDataTests(unittest.TestCase):
             self.assertEqual(row["date"], latest["date"].strftime("%Y-%m-%d"))
             for key in ("close", "volume", "intraday_range_percent"):
                 self.assertEqual(row[key], latest[key])
-            self.assertAlmostEqual(row["max_range"], frame["intraday_range_percent"].max())
-            self.assertAlmostEqual(row["average_range"], frame["intraday_range_percent"].mean())
+            ranges = frame["intraday_range_percent"]
+            self.assertAlmostEqual(row["max_range"], ranges.max())
+            self.assertAlmostEqual(row["average_range"], ranges.mean())
+            self.assertAlmostEqual(row["median_range"], ranges.median())
+            self.assertEqual(row["range_sessions"], ranges.count())
         json.dumps(rows, allow_nan=False)
+
+    def test_recent_patterns_flag_distinct_price_behavior_without_price_or_volume_cutoffs(self):
+        flat = price_path([5, 6])
+        flat.loc[1, ["open", "low"]] = 6
+        fades = price_path([5, 5, 5])
+        fades.loc[1:, "high"] = 6
+        cases = {
+            "UP": (price_path([5, 6, 7]), {"upper_run"}),
+            "DOWN": (price_path([9, 8, 7]), {"lower_run"}),
+            "FLIP": (price_path([6, 7, 7, 6]), {"circuit_flip"}),
+            "NOFLIP": (price_path([6, 7, 7, 7, 7, 6]), set()),
+            "FLAT": (flat, {"flat_circuit"}),
+            "FREQUENT": (price_path([5, 6, 6, 7, 7, 8, 8, 9]), {"frequent_circuit"}),
+            "FADES": (fades, {"upper_fade"}),
+            "ROUNDTRIP": (price_path([5, 5.7, 6.4, 7.1, 6.3, 5.5]), {"runup_giveback"}),
+            "ROUNDTRIP_HIGH": (price_path([50, 53, 56, 61, 56, 51]), {"runup_giveback"}),
+            "SMALL_REVERSAL": (price_path([50, 52, 53, 51]), set()),
+            "LOCKS": (
+                price_path([5, 6, 7, 6, 5], volume=100_000_000),
+                {"upper_run", "lower_run", "circuit_flip", "frequent_circuit", "runup_giveback"},
+            ),
+            "NOREF": (price_path([6]), set()),
+            "QUIET": (price_path([5, 5.2, 5, 5.1], volume=10), set()),
+        }
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            for symbol, (frame, _) in cases.items():
+                cache_api_prices(connection, frame, symbol, date(2025, 1, 1), date(2025, 1, 31))
+        rows = load_intraday_overview(self.database, cases, 120)
+        self.assertEqual({row["symbol"]: set(row["screen_flags"]) for row in rows}, {
+            symbol: expected for symbol, (_, expected) in cases.items()
+        })
+        self.assertEqual(
+            [row["symbol"] for row in screen_intraday_overview(rows, {"lower_run", "circuit_flip"})],
+            ["UP", "NOFLIP", "FLAT", "FREQUENT", "FADES", "ROUNDTRIP", "ROUNDTRIP_HIGH",
+             "SMALL_REVERSAL", "NOREF", "QUIET"],
+        )
+
+    def test_pattern_window_uses_prior_reference_but_excludes_old_events(self):
+        boundary = price_path([5, 6, 7])
+        boundary.loc[2, ["open", "low"]] = 7
+        old = price_path([5, 6, 7] + [7] * 20)
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            for symbol, frame in (("EDGE", boundary), ("OLD", old)):
+                cache_api_prices(connection, frame, symbol, date(2025, 1, 1), date(2025, 2, 28))
+            connection.execute("UPDATE stock_prices SET ldcp = NULL WHERE symbol = 'EDGE' AND date = '2025-01-06'")
+        edge, old = load_intraday_overview(self.database, ["EDGE", "OLD"], 120)
+        self.assertEqual(edge["screen_flags"], ["flat_circuit", "upper_run"])
+        self.assertNotIn("upper_run", old["screen_flags"])
+        one_day, = load_intraday_overview(self.database, ["EDGE"], 1)
+        self.assertEqual(one_day["screen_flags"], ["flat_circuit"])
+
+    def test_sequence_filters_do_not_bridge_missing_weekdays_or_rebased_prices(self):
+        missing = price_path([5, 6, 7])
+        missing.loc[2, "date"] = pd.Timestamp("2025-01-07")
+        reset = price_path([5, 6, 8])
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            for symbol, frame in (("GAP", missing), ("RESET", reset)):
+                cache_api_prices(connection, frame, symbol, date(2025, 1, 1), date(2025, 1, 31))
+            connection.execute("UPDATE stock_prices SET ldcp = 7 WHERE symbol = 'RESET' AND date = '2025-01-06'")
+        rows = load_intraday_overview(self.database, ["GAP", "RESET"], 120)
+        self.assertEqual([row["screen_flags"] for row in rows], [[], []])
 
     def test_shared_axes_and_zoom_preserve_each_plot_and_json_safety(self):
         frame = calculate_intraday_ranges(prices())
@@ -665,6 +738,92 @@ class IntradayInteractionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(index.options, ["KSE30"])
                     fetch.assert_not_called()
                 await user.should_see("No stock plotted.")
+
+    async def test_comparison_screens_update_loaded_rows_and_chart_choices(self):
+        from nicegui import ui
+        from nicegui.testing import user_simulation
+        from psx_stock_tool.intraday_dashboard import build_intraday_dashboard
+
+        with TemporaryDirectory() as directory:
+            database = str(Path(directory) / "prices.db")
+            save_stock_list("LOCKS, LOWPRICE, SPIKE, STEADY, MISSING", database)
+            steady = pd.DataFrame({
+                "date": pd.bdate_range("2025-01-02", periods=12),
+                "open": 20.0, "high": 20.4, "low": 20.0, "close": 20.0, "volume": 60_000,
+            })
+            spike = steady.copy()
+            spike.loc[spike.index[-1], ["low", "high"]] = [18.0, 22.0]
+            samples = {
+                "LOCKS": price_path([5, 6, 7, 6, 5], volume=100_000_000),
+                "LOWPRICE": steady.assign(open=5.0, high=5.4, low=5.0, close=5.0, volume=100),
+                "SPIKE": spike,
+                "STEADY": steady,
+            }
+            with closing(sqlite3.connect(database)) as connection, connection:
+                for symbol, frame in samples.items():
+                    cache_api_prices(connection, frame, symbol, date(2025, 1, 1), date(2025, 1, 31))
+
+            async def page():
+                await build_intraday_dashboard(database)
+
+            async with user_simulation() as user:
+                ui.page("/")(page)
+                await user.open("/")
+                await user.should_see("5 stock(s) selected for the next plot.", retries=100)
+                user.find("Plot cached charts").click()
+                await user.should_see("Loaded cached history for 4 stock(s). No stored data: MISSING.", retries=100)
+                watch = next(iter(user.find(ui.table).elements))
+                selection = next(iter(user.find("Stock to chart").elements))
+                chart = next(iter(user.find(ui.echart).elements))
+
+                def assert_results(*symbols):
+                    self.assertEqual([row["symbol"] for row in watch.rows], list(symbols))
+                    self.assertEqual(selection.options, list(symbols))
+
+                def toggle(label):
+                    user.find(kind=ui.checkbox, content=label).click()
+
+                assert_results("LOCKS", "LOWPRICE", "SPIKE", "STEADY")
+                self.assertEqual(watch.props["columns"][-1]["name"], "indices")
+                self.assertIn("Consecutive lower closes", watch.rows[0]["screen_labels"])
+                self.assertEqual(watch.rows[0]["volume"], 100_000_000)
+                self.assertEqual(watch.rows[2]["median_range"], watch.rows[3]["median_range"])
+                self.assertGreater(watch.rows[2]["average_range"], watch.rows[3]["average_range"])
+                self.assertEqual(selection.value, "LOCKS")
+                with (
+                    patch("psx_stock_tool.intraday_dashboard.load_intraday_overview") as overview,
+                    patch("psx_stock_tool.intraday_dashboard.load_intraday_history") as history,
+                ):
+                    toggle("Consecutive upper closes")
+                    assert_results("LOWPRICE", "SPIKE", "STEADY")
+                    self.assertIsNone(selection.value)
+                    self.assertEqual(chart.options, {})
+                    toggle("Consecutive upper closes")
+                    assert_results("LOCKS", "LOWPRICE", "SPIKE", "STEADY")
+                    toggle("Consecutive lower closes")
+                    assert_results("LOWPRICE", "SPIKE", "STEADY")
+                    for label in (
+                        "Consecutive upper closes", "Upper/lower circuit flips", "Frequent circuit closes",
+                        "Near-flat limit candles", "Repeated failed upper touches", "Run-up and sharp giveback",
+                        "Spike-driven averages",
+                    ):
+                        toggle(label)
+                    assert_results("LOWPRICE", "STEADY")
+                    await user.should_see("Showing 2 of 4 loaded stock(s).")
+                    overview.assert_not_called()
+                    history.assert_not_called()
+                user.find("Stock to chart").trigger("update:modelValue", {"value": 0, "label": "LOWPRICE"})
+                await user.should_see("LOWPRICE | 2025-01-02", retries=100)
+                toggle("Spike-driven averages")
+                assert_results("LOWPRICE", "SPIKE", "STEADY")
+                self.assertEqual(selection.value, "LOWPRICE")
+                self.assertEqual(chart.options["xAxis"][0]["data"][0], "2025-01-02")
+
+                toggle("Spike-driven averages")
+                user.find("History (calendar days)").clear().type("1")
+                user.find("Plot cached charts").click()
+                await user.should_see("LOWPRICE | 2025-01-17 to 2025-01-17", retries=100)
+                assert_results("LOCKS", "LOWPRICE", "SPIKE", "STEADY")
 
 
 if __name__ == "__main__":

@@ -305,9 +305,42 @@ are still included in **All eligible stocks**.
 
 Click **Plot cached charts** to load the comparison table for the chosen scope.
 Opening the page does not load any price history or contact PSX. The table shows
-sector, indices, latest session, latest/maximum/average intraday range
-percentage, close and volume. Select a row or use **Stock to chart** to load
-that individual stock's history. Hover over the graphs to see each day's values.
+sector, latest session, close, range statistics, trading activity, and indices.
+Select a row or use **Stock to chart** to load that stock's history. Hover over
+the graphs to see each day's values.
+
+Sort by **Median range %** (highest first) to compare typical daily movement
+across the selected history. The **Average range %** still shows the arithmetic
+mean, which a few unusually wide sessions can inflate.
+
+The eight optional **Comparison filters** are off by default. **Screen flags**
+shows observed patterns even when filters are off. Checking a box removes
+stocks with that flag from the table and chart picker immediately. It does not
+change which stocks are fetched. There is no minimum price or volume.
+
+- **Consecutive upper closes** and **Consecutive lower closes** are separate
+  filters for two or more consecutive closes at the respective estimated limit.
+- **Upper/lower circuit flips** flags a close at one limit followed by a close
+  at the opposite limit within three sessions.
+- **Frequent circuit closes** flags at least four closes at either limit
+  accounting for at least 25% of the recent cached sessions.
+- **Near-flat limit candles** flags a session where all four OHLC prices are
+  within Rs 0.02 of the same estimated limit.
+- **Repeated failed upper touches** flags at least two sessions that touched
+  the upper limit but closed at or below the circuit reference price.
+- **Run-up and sharp giveback** flags a rise of at least two circuit steps
+  within five sessions, then a fall of at least 1.5 steps within five sessions
+  of the peak. Each step is `max(Rs 1, 10% of the starting or peak close)`.
+- **Spike-driven averages** flags an average range above 1.5 times the median
+  when at least ten daily ranges are valid in the selected history.
+
+Except for spike-driven averages, these checks use up to the last 20 cached
+sessions within the selected history for each stock. Sequence checks skip
+weekends, and break at missing weekdays or a changed LDCP reference (beyond the
+Rs 0.02 tolerance). This conservative gap rule also breaks runs across weekday
+holidays. An unflagged stock is not necessarily safe: missing data can hide
+patterns, and daily candles cannot establish order-book locks, manipulation,
+or achievable returns.
 
 Use the **Price chart** radio buttons to switch between **Line** (with selectable
 Open/High/Low/Close lines and minimum/maximum annotations) and **Candlesticks**
