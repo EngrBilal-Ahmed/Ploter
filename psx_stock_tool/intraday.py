@@ -189,6 +189,9 @@ def load_intraday_overview(database_file, symbols, days):
         recent = pd.DataFrame.from_records(candles.fetchall(), columns=[col[0] for col in candles.description])
 
     price_flags = _recent_price_flags(recent)
+    recent_rows = recent.loc[recent["in_window"].eq(1)]
+    volumes = pd.to_numeric(recent_rows["volume"], errors="coerce")
+    average_volumes = volumes.where(volumes.ge(0)).groupby(recent_rows["symbol"], sort=False).mean()
     results = []
     for record in rows:
         row = {key: _number(value) if isinstance(value, float) else value for key, value in dict(record).items()}
@@ -199,14 +202,24 @@ def load_intraday_overview(database_file, symbols, days):
             and average > MAX_AVERAGE_TO_MEDIAN * typical
         ):
             flags.add("range_spike")
-        results.append({**row, "screen_flags": sorted(flags)})
+        results.append({
+            **row, "screen_flags": sorted(flags),
+            "average_volume": _number(average_volumes.get(row["symbol"])),
+        })
     return results
 
 
-def screen_intraday_overview(rows, enabled_flags):
-    """Exclude only rows with an observed pattern that the user chose to skip."""
+def screen_intraday_overview(rows, enabled_flags, *, min_average_volume=None):
+    """Apply the selected pattern exclusions and optional strict volume threshold."""
     enabled = set(enabled_flags)
-    return [row for row in rows if enabled.isdisjoint(row["screen_flags"])]
+    return [
+        row for row in rows
+        if enabled.isdisjoint(row["screen_flags"])
+        and (
+            min_average_volume is None
+            or (row["average_volume"] is not None and row["average_volume"] > min_average_volume)
+        )
+    ]
 
 
 def load_intraday_history(database_file, symbols, days, circuit_config=INTRADAY_CIRCUITS):

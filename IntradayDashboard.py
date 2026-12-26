@@ -12,7 +12,10 @@ if __name__ == "__main__":
     freeze_support()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", default=str(Path(__file__).resolve().with_name("stock_data.db")))
-    parser.add_argument("--eligible-file", type=Path, default=DEFAULT_ELIGIBLE_FILE)
+    parser.add_argument(
+        "--eligible-file", type=Path, default=DEFAULT_ELIGIBLE_FILE,
+        help="Local REG eligibility XML used until a PSX list is cached.",
+    )
     parser.add_argument("--port", type=int, default=8082)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()

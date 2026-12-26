@@ -1,5 +1,7 @@
 """NiceGUI dashboard preserving the original NumPy plotter's daily-range view."""
 
+from queue import Empty, SimpleQueue
+import re
 import sqlite3
 from xml.etree.ElementTree import ParseError
 
@@ -8,7 +10,7 @@ from requests import RequestException
 
 from .config import AppConfig, PRICE_GRAPH_OPTIONS
 from .data import get_stock_frames, load_stock_list, save_stock_list
-from .eligibility import DEFAULT_ELIGIBLE_FILE, load_eligible_stocks
+from .eligibility import DEFAULT_ELIGIBLE_FILE, load_local_reg_stocks, load_reg_stock_snapshot, refresh_reg_stocks
 from .gui import DEFAULT_STOCKS, parse_stock_symbols
 from .intraday import (
     FLIP_SESSIONS, FREQUENT_CIRCUIT_MIN, FREQUENT_CIRCUIT_SHARE, GIVEBACK_STEPS,
@@ -17,6 +19,11 @@ from .intraday import (
     intraday_chart_options, load_intraday_history, load_intraday_overview, screen_intraday_overview,
 )
 from .stock_classifications import load_stock_classifications, refresh_stock_classifications
+
+
+_DEFAULT_MIN_VOLUME = 10_000
+_VOLUME_INPUT = re.compile(r"([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)\s*([kKmM]?)")
+_VOLUME_MULTIPLIERS = {"": 1, "k": 1_000, "m": 1_000_000}
 
 
 _SCREENS = {
@@ -59,9 +66,9 @@ def _columns(names):
 
 async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE_FILE):
     active = {
-        "eligible": [], "classifications": {}, "indices": {}, "sectors": {},
+        "eligible": [], "classifications": None, "indices": {}, "sectors": {},
         "rows": [], "symbol": None, "frame": None, "history_days": None,
-        "busy": False,
+        "busy": False, "min_average_volume": _DEFAULT_MIN_VOLUME,
     }
     ui.colors(primary="#2563eb", secondary="#0f766e", accent="#f97316")
     ui.add_head_html(
@@ -101,8 +108,9 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
                     [], label="Sector", with_input=True, clearable=True,
                 ).classes("w-full sm:w-80")
                 refresh_metadata = ui.button("Refresh sectors & indices", icon="refresh").props("outline")
+                refresh_eligibility = ui.button("Refresh eligible stocks", icon="refresh").props("outline")
             scope_summary = ui.label("Loading stock lists...").classes("text-sm text-slate-600")
-            eligibility_status = ui.label("").classes("text-sm text-amber-800")
+            eligibility_status = ui.label("Loading eligible REG stocks...").classes("text-sm text-slate-600")
             metadata_status = ui.label("Loading cached sectors and indices...").classes("text-sm text-slate-600")
             with ui.row().classes("items-start gap-5"):
                 history_days = ui.number("History (calendar days)", value=120, min=1, step=1, format="%.0f", ).classes(
@@ -131,10 +139,19 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
         line_settings.set_visibility(price_view.value == "line")
 
         status = ui.label("Choose stocks, then click Plot cached charts.").classes("text-slate-700")
+        fetch_progress = ui.linear_progress(show_value=False).props('aria-label="Stock update progress"').classes("w-full")
+        fetch_progress.set_visibility(False)
         errors = ui.textarea("Fetch errors / empty responses").props("readonly").classes("w-full")
         errors.set_visibility(False)
         with ui.card().classes("w-full rounded-xl gap-1"):
             ui.label("Comparison filters").classes("font-semibold")
+            minimum_volume = ui.input(
+                "Minimum average volume (shares)", value=f"{_DEFAULT_MIN_VOLUME:,}", placeholder="No minimum",
+            ).props("outlined dense clearable maxlength=26").classes("w-full sm:w-72").without_auto_validation()
+            ui.label(
+                f"Shows stocks above this average across up to {PATTERN_SESSIONS} cached sessions. "
+                "Clear the field to include stocks below the threshold or without volume data."
+            ).classes("text-sm text-slate-600")
             ui.label("Exclude stocks with these patterns:").classes("text-sm text-slate-600")
             with ui.element("div").classes("grid w-full grid-cols-1 gap-x-4 sm:grid-cols-2 lg:grid-cols-3"):
                 screen_controls = {
@@ -157,6 +174,7 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
                     ("close", "Close (Rs.)"), ("intraday_range_percent", "Last range %"),
                     ("max_range", "Max range %"), ("average_range", "Average range %"),
                     ("median_range", "Median range %"), ("volume", "Last volume"),
+                    ("average_volume", f"Avg volume ({PATTERN_SESSIONS} sessions)"),
                 ]),
                 {
                     "name": "screen_labels", "field": "screen_labels", "label": "Screen flags", "align": "left",
@@ -181,9 +199,9 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
         ).classes("text-sm text-amber-800")
 
     controls = [
-        stock_input, apply_stocks, refresh_metadata, history_days, refresh_days,
+        stock_input, apply_stocks, refresh_metadata, refresh_eligibility, history_days, refresh_days,
         cached_button, fetch_button, selection, price_view, *price_lines.values(),
-        *screen_controls.values(),
+        minimum_volume, *screen_controls.values(),
     ]
 
     def selected_symbols():
@@ -257,12 +275,15 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
     def matching_rows(rows):
         return screen_intraday_overview(
             rows, (key for key, checkbox in screen_controls.items() if checkbox.value),
+            min_average_volume=active["min_average_volume"],
         )
 
     def update_watch(rows):
+        snapshot = active["classifications"]
+        classifications = snapshot.stocks if snapshot else {}
         display_rows = []
         for row in rows:
-            stock = active["classifications"].get(row["symbol"])
+            stock = classifications.get(row["symbol"])
             display_rows.append({
                 **row, "sector": stock.sector if stock else "",
                 "indices": ", ".join(stock.indices) if stock else "",
@@ -287,12 +308,27 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
         if active["symbol"] is None:
             show_symbol()
 
-    def show_classifications(snapshot):
-        active["classifications"] = snapshot.stocks if snapshot else {}
+    def minimum_volume_changed(event):
+        text = (event.value or "").strip()
+        threshold = None
+        if text:
+            match = _VOLUME_INPUT.fullmatch(text)
+            if not match:
+                minimum_volume.error = "Enter a value such as 10000, 10K, or 1M. The previous filter is still active."
+                return
+            digits, suffix = match.groups()
+            threshold = int(digits.replace(",", "")) * _VOLUME_MULTIPLIERS[suffix.lower()]
+        minimum_volume.error = None
+        active["min_average_volume"] = threshold
+        comparison_filters_changed()
+
+    def update_classification_scopes():
+        snapshot = active["classifications"]
+        classifications = snapshot.stocks if snapshot else {}
         indices, sectors = {}, {}
         matched = 0
         for symbol in active["eligible"]:
-            stock = active["classifications"].get(symbol)
+            stock = classifications.get(symbol)
             if stock is None:
                 continue
             matched += 1
@@ -318,6 +354,33 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
                 + (" The previous filter is no longer available and was cleared." if cleared else "")
             )
 
+    def show_reg_snapshot(snapshot):
+        active["eligible"] = sorted(snapshot.stocks)
+        eligibility_status.set_text(
+            f"PSX REG list refreshed {snapshot.updated_at:%Y-%m-%d %H:%M UTC}. "
+            f"{len(active['eligible'])} eligible REG listing(s)."
+        )
+
+    async def load_eligibility():
+        cache_error = ""
+        try:
+            snapshot = await run.io_bound(load_reg_stock_snapshot, database_file)
+        except (sqlite3.Error, ValueError) as error:
+            cache_error = f"Could not load cached PSX REG stocks: {error} "
+        else:
+            if snapshot is not None:
+                show_reg_snapshot(snapshot)
+                return
+        try:
+            active["eligible"] = sorted(await run.io_bound(load_local_reg_stocks, eligible_file))
+        except (OSError, ParseError, ValueError) as error:
+            eligibility_status.set_text(f"{cache_error}Could not load the local REG stock list: {error}")
+        else:
+            eligibility_status.set_text(
+                f"{cache_error}Using {len(active['eligible'])} local REG stock(s). "
+                "Click Refresh eligible stocks for the latest list."
+            )
+
     def show_symbol(*, preserve_zoom=False):
         symbol, frame = active["symbol"], active["frame"]
         previous_zoom = chart.options.get("dataZoom", [])
@@ -332,7 +395,8 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
             elif active["rows"] and symbol is None:
                 detail.set_text(
                     "Choose a stock to chart from the comparison." if selection.options
-                    else "No stocks match the active filters. Uncheck a filter or load a longer history."
+                    else "No stocks match the active filters. Clear the volume minimum, "
+                         "uncheck a pattern, or load a longer history."
                 )
             else:
                 detail.set_text("No cached history for the selected stocks. Fetch data or change the stock selection.")
@@ -431,9 +495,37 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
             return
         set_busy(True)
         errors.set_visibility(False)
-        status.set_text(f"Fetching missing sessions for {len(config.stock_names)} stock(s)...")
+        total = len(config.stock_names)
+        completed = 0
+        messages = SimpleQueue()
+
+        def update_progress():
+            nonlocal completed
+            last_symbol = None
+            while True:
+                try:
+                    last_symbol = messages.get_nowait()
+                except Empty:
+                    break
+                completed += 1
+            if last_symbol is not None:
+                fetch_progress.set_value(completed / total)
+                status.set_text(f"Fetching / updating: {completed} / {total} stocks processed (last: {last_symbol}).")
+
+        fetch_progress.set_value(0)
+        fetch_progress.set_visibility(True)
+        status.set_text(f"Checking cached history: 0 / {total} stocks processed.")
+        timer = ui.timer(0.2, update_progress)
         try:
-            frames, errors_by_symbol = await run.io_bound(get_stock_frames, config.stock_names, config)
+            result = await run.io_bound(
+                get_stock_frames, config.stock_names, config, on_stock_processed=messages.put,
+            )
+            if result is None:
+                return
+            frames, errors_by_symbol = result
+            update_progress()
+            fetch_progress.set_value(1)
+            status.set_text(f"{total} / {total} stocks processed. Reloading charts...")
             failures = [f"{symbol}: {error}" for symbol, error in errors_by_symbol.items()]
             failures.extend(
                 f"{symbol}: no candles in the requested period; older cache may be shown."
@@ -449,9 +541,11 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
                  if failures else "Fetch finished. ") + message
             )
         except (sqlite3.Error, ValueError, OverflowError, RuntimeError) as error:
-            status.set_text(f"Could not reload history after fetching: {error}")
+            status.set_text(f"Could not complete the fetch/update: {error}")
             ui.notify(str(error), type="negative")
         finally:
+            timer.cancel()
+            fetch_progress.set_visibility(False)
             set_busy(False)
 
     async def apply_stock_list():
@@ -474,11 +568,28 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
         set_busy(True)
         metadata_status.set_text("Refreshing sector and index memberships from PSX...")
         try:
-            show_classifications(await run.io_bound(refresh_stock_classifications, database_file))
+            active["classifications"] = await run.io_bound(refresh_stock_classifications, database_file)
+            update_classification_scopes()
         except (RequestException, ValueError, sqlite3.Error) as error:
             metadata_status.set_text(
                 f"Could not refresh sectors and indices: {error}"
                 + (" Keeping cached classifications." if active["classifications"] else "")
+            )
+        finally:
+            set_busy(False)
+
+    async def refresh_eligible():
+        if active["busy"]:
+            return
+        set_busy(True)
+        eligibility_status.set_text("Downloading the eligible REG stock list from PSX...")
+        try:
+            show_reg_snapshot(await run.io_bound(refresh_reg_stocks, database_file))
+            update_classification_scopes()
+        except (RequestException, ParseError, ValueError, sqlite3.Error) as error:
+            eligibility_status.set_text(
+                f"Could not refresh eligible stocks: {error}"
+                + (" Keeping the current REG stock list." if active["eligible"] else "")
             )
         finally:
             set_busy(False)
@@ -491,6 +602,7 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
     sector_filter.on_value_change(lambda: scope_changed(sector_filter))
     selection.on_value_change(chart_selection_changed)
     price_view.on_value_change(lambda: show_symbol(preserve_zoom=True))
+    minimum_volume.on_value_change(minimum_volume_changed)
     for checkbox in screen_controls.values():
         checkbox.on_value_change(comparison_filters_changed)
 
@@ -512,6 +624,7 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
     ))
     apply_stocks.on_click(apply_stock_list)
     refresh_metadata.on_click(refresh_classifications)
+    refresh_eligibility.on_click(refresh_eligible)
     cached_button.on_click(load_selected)
     fetch_button.on_click(fetch_selected)
 
@@ -526,14 +639,13 @@ async def build_intraday_dashboard(database_file, eligible_file=DEFAULT_ELIGIBLE
             stocks = parse_stock_symbols(saved if saved is not None else DEFAULT_STOCKS)
             stock_input.set_value(", ".join(stocks))
             selected.set_options(stocks, value=stocks.copy())
+        await load_eligibility()
         try:
-            active["eligible"] = sorted(await run.io_bound(load_eligible_stocks, eligible_file))
-        except (OSError, ParseError, ValueError) as error:
-            eligibility_status.set_text(f"Could not load the eligible-stock list: {error}")
-        try:
-            show_classifications(await run.io_bound(load_stock_classifications, database_file))
+            active["classifications"] = await run.io_bound(load_stock_classifications, database_file)
         except (sqlite3.Error, ValueError) as error:
             metadata_status.set_text(f"Could not load cached sectors and indices: {error}")
+        else:
+            update_classification_scopes()
     finally:
         set_busy(False)
 

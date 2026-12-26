@@ -1,3 +1,4 @@
+from collections import Counter
 from contextlib import closing
 from datetime import timedelta
 import sqlite3
@@ -53,8 +54,8 @@ def calculate_intraday_ranges(frame):
     return frame
 
 
-def get_stock_frames(stock_names, config):
-    """Fetch selected stocks together, returning their sorted frames and download errors."""
+def get_stock_frames(stock_names, config, *, on_stock_processed=None):
+    """Fetch selected stocks together and optionally report each completed price check."""
     symbols = list(dict.fromkeys(symbol.strip().upper() for symbol in stock_names))
     if "" in symbols or config.total_days < 0:
         raise ValueError("Stock symbols must not be blank and history days must not be negative.")
@@ -64,10 +65,22 @@ def get_stock_frames(stock_names, config):
     with closing(sqlite3.connect(config.database_file, timeout=30)) as connection:
         initialize_database(connection)
         plans = plan_price_fetches(connection, dict.fromkeys(symbols, start_date), end_date, config.refresh_days)
+        remaining_days = Counter()
+        if on_stock_processed is not None:
+            for plan in plans:
+                remaining_days[plan.symbol] += len(plan.days)
+            for symbol in symbols:
+                if not remaining_days[symbol]:
+                    on_stock_processed(symbol)
         failures = {}
         for plan, _, error in fetch_price_ranges(connection, plans):
             if error is not None:
                 failures.setdefault(plan.symbol, []).append(str(error))
+            if on_stock_processed is not None:
+                # The router may split a planned range into multiple download batches.
+                remaining_days[plan.symbol] -= len(plan.days)
+                if not remaining_days[plan.symbol]:
+                    on_stock_processed(plan.symbol)
         frames = {
             symbol: pd.read_sql_query(
                 """

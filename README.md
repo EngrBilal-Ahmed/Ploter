@@ -291,11 +291,21 @@ Optional arguments: `--port 8083`, `--database path\to\cache.db`,
 
 Choose a scope: **Stocks to compare** from your personal list, **All eligible
 stocks**, a PSX **Index**, or a **Sector**. Choosing an index or sector replaces
-the other scope and includes only stocks in the eligibility XML. The **Stock
+the other scope and includes only stocks in the eligible REG list. The **Stock
 list** box sits beside **Stocks to compare** on wider screens. Paste any symbols
 (including Excel cells) into **Stock list** and click **Apply stock list** below
 it to save them in the SQLite cache shared with the original plotter. Saving or
 changing the selection does not plot anything.
+
+Click **Refresh eligible stocks** to download the current [PSX REG eligibility
+list](https://dps.psx.com.pk/eligible-scrips). The dashboard keeps ordinary
+shares, ETFs, REITs, and other regularly traded REG units, including listed
+funds and Modarabas. It excludes futures contracts, rights, preference
+shares, warrants, debt, and GEM listings. It saves the last successful list
+in SQLite for later visits and uses the local `--eligible-file` as the
+fallback when there is no valid saved list. A refresh changes the eligible,
+index and sector choices for the next plot; it does not change your personal
+stock list or cached prices.
 
 Click **Refresh sectors & indices** to load or update classifications from the
 [PSX stock screener](https://dps.psx.com.pk/screener). The dashboard reuses the
@@ -313,10 +323,17 @@ Sort by **Median range %** (highest first) to compare typical daily movement
 across the selected history. The **Average range %** still shows the arithmetic
 mean, which a few unusually wide sessions can inflate.
 
-The eight optional **Comparison filters** are off by default. **Screen flags**
+**Minimum average volume (shares)** starts at **10,000** and shows only stocks
+whose mean traded volume is strictly higher. It uses up to the last 20 cached
+sessions in the plotted history, ignoring missing volume but counting zero.
+Stocks without a known average are hidden while the filter is on. Enter a
+whole number (e.g. `10,000` or `10K`) or clear the field to disable it. This
+filters the table and chart picker without changing which stocks are fetched.
+
+The eight optional price-pattern filters are off by default. **Screen flags**
 shows observed patterns even when filters are off. Checking a box removes
 stocks with that flag from the table and chart picker immediately. It does not
-change which stocks are fetched. There is no minimum price or volume.
+change which stocks are fetched. There is no minimum price.
 
 - **Consecutive upper closes** and **Consecutive lower closes** are separate
   filters for two or more consecutive closes at the respective estimated limit.
@@ -371,9 +388,11 @@ the full displayed history. Price-line visibility can be changed without fetchin
 session, whose date is always displayed; this can be old data.
 **Fetch / update selected** uses the original plotter's missing-history and
 recent-refresh mechanism through today, with the configured history and refresh
-days. Fetching runs off the UI thread, updates the shared SQLite cache, and reports
-per-stock failures/empty requested periods while keeping available history
-viewable. An empty provider response does not imply up-to-date cached data.
+days. A progress bar counts each stock once after its planned date ranges
+finish, including stocks that needed no download. Fetching runs off the UI
+thread, updates the shared SQLite cache, and reports per-stock failures or
+empty periods while keeping available history viewable. An empty provider
+response does not imply up-to-date cached data.
 
 These are **daily OHLC-derived intraday ranges**, not live or minute-level
 intraday feeds. Daily high/low data cannot establish the sequence of trades,
